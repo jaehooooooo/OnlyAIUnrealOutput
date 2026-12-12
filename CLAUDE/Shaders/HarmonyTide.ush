@@ -1,0 +1,173 @@
+// HarmonyTide.ush
+//
+// Version 4 of the show: "Tide". Sound as real waves. The wall is a ripple tank solved on
+// the CPU (Source/Harmony/HarmonyTideSim.cpp): the painted things are slower glass set
+// into it, the edge of the picture and the edge of the board are ridges, and every note of
+// the score drives the water where the thing that plays it is painted. Nothing here is
+// drawn by hand: the reflections off the cello, the rings caught inside a bowl, the figure
+// that a chord in tune settles into are all whatever the wave equation makes of this
+// picture.
+//
+// The tank arrives as a float texture over the same region as the distance fields:
+//   R = height of the water now, G = how hard it has been moving lately (amplitude),
+//   B = the same with a long memory (what the waves have crossed)
+
+#ifndef HARMONY_TIDE_USH
+#define HARMONY_TIDE_USH
+
+float3 HmTideSample(Texture2D TexSim, float2 uv, float2 size)
+{
+	float2 x = saturate(uv) * size - 0.5;
+	float2 f = frac(x);
+	int2 i = int2(floor(x));
+	int2 hi = int2(size) - 1;
+	int2 i0 = clamp(i, int2(0, 0), hi);
+	int2 i1 = clamp(i + 1, int2(0, 0), hi);
+	float3 a = TexSim.Load(int3(i0.x, i0.y, 0)).rgb;
+	float3 b = TexSim.Load(int3(i1.x, i0.y, 0)).rgb;
+	float3 cc = TexSim.Load(int3(i0.x, i1.y, 0)).rgb;
+	float3 d = TexSim.Load(int3(i1.x, i1.y, 0)).rgb;
+	// smooth the weights a little: the grid is coarser than the projector
+	f = f * f * (3.0 - 2.0 * f);
+	return lerp(lerp(a, b, f.x), lerp(cc, d, f.x), f.y);
+}
+
+float3 HmShowTide(HmCtx c, Texture2D TexSim)
+{
+	float t = c.t;
+	float2 q = c.q;
+	float pix = c.pix;
+	float level = c.aux0.x;
+	float3 L = float3(0.0, 0.0, 0.0);
+
+	float curtain = 1.0 - smoothstep(HM_SHOW_END - 3.0, HM_SHOW_END - 0.3, t);
+	float harmonyOn = smoothstep(HM_ACT_HARMONY, HM_ACT_HARMONY + 2.0, t);
+	float asleep = max(c.idleK, 1.0 - c.showOn);
+
+	float2 size = c.modeP.yz;
+	float3 w = HmTideSample(TexSim, c.uvD, size);
+	float inTank = step(0.0, c.uvD.x) * step(c.uvD.x, 1.0) * step(0.0, c.uvD.y) * step(c.uvD.y, 1.0);
+	float height = w.r * inTank;
+	float amp = w.g * inTank;
+	float wake = w.b * inTank;
+
+	// The eye adapts a little to how loud the water is, so a single drop and a full chord both read.
+	float norm = 0.10 + 0.85 * level;
+	float hn = height / norm;
+	// The light is drawn the way light falls through real water onto the floor of a pool: the
+	// curved surface is a lens, and where its curvature brings the light to a focus there is
+	// a thin bright thread. So waves read as lines, never as patches.
+	float2 du = 2.0 / size;
+	float hl = HmTideSample(TexSim, c.uvD - float2(du.x, 0.0), size).r;
+	float hr = HmTideSample(TexSim, c.uvD + float2(du.x, 0.0), size).r;
+	float hu = HmTideSample(TexSim, c.uvD - float2(0.0, du.y), size).r;
+	float hd = HmTideSample(TexSim, c.uvD + float2(0.0, du.y), size).r;
+	float focus = -(hl + hr + hu + hd - 4.0 * w.r) * 0.25 * 16.0 / norm * inTank;
+	float thread = saturate((1.0 / max(abs(1.0 - focus), 0.14) - 1.0) / 4.5) * step(0.0, focus);
+	float soft = HmSq(smoothstep(0.18, 1.05, hn));
+	float crest = saturate(0.22 * soft + thread);
+	float fine = 0.5 * smoothstep(0.95, 1.9, hn);
+	// where the water has been crossed but stands still: a node. In the last act the light settles there.
+	float node = exp(-HmSq(amp / (0.42 * norm))) * (1.0 - exp(-HmSq(wake / (0.55 * norm))));
+	float moved = 1.0 - exp(-HmSq(amp / (0.9 * norm)));
+	float crossed = 1.0 - exp(-HmSq(wake / (0.9 * norm)));
+
+	// ------------------------------------------------------------------
+	// On the picture: the paint shows only where the water is high, in its own colours, and
+	// keeps a glow where waves have lately been. The picture's line work catches more of it.
+	// ------------------------------------------------------------------
+	float3 paintTone = c.tint * (0.07 + 0.80 * c.lumc + 1.05 * c.mA.a);
+	L += paintTone * (0.62 * crest + 0.38 * fine) * lerp(1.0, 0.72, harmonyOn) * c.inside;
+	L += paintTone * crossed * lerp(0.20, 0.12, harmonyOn) * c.inside;
+
+	// A standing figure: where the water keeps moving in one place the light turns to gold.
+	float3 gold = lerp(HM_GOLD, HM_WHITE, 0.35);
+	float standing = harmonyOn * curtain;
+	L += gold * standing * (0.34 * moved * crest + 0.30 * node) * (0.25 + 0.75 * c.lumc + 0.5 * c.mA.a) * c.inside;
+
+	// ------------------------------------------------------------------
+	// On the board and the wall: the same water as plain moonlight, thinner the further it runs
+	// ------------------------------------------------------------------
+	float3 wallCol = lerp(HM_MOON, gold, 0.55 * harmonyOn * moved);
+	L += wallCol * (0.19 * crest + 0.12 * fine + 0.02 * crossed) * c.outside * c.wallGain;
+
+	// ------------------------------------------------------------------
+	// What plays: strings, vessels struck like bells, fruit, blossoms
+	// ------------------------------------------------------------------
+	L += HmStringsLight(c, 1.0);
+
+	float3 struck = float3(0.0, 0.0, 0.0);
+	for (int iCh = 0; iCh < HM_CHIME_COUNT; ++iCh)
+	{
+		float dt = t - HM_CHIME[iCh].x;
+		if (dt > 0.0 && dt < 4.0)
+		{
+			int v = int(HM_CHIME[iCh].y + 0.5);
+			float dv = (v == 0) ? c.dA.y : ((v == 1) ? c.dA.z : ((v == 2) ? c.dA.w : c.dB.x));
+			float e = exp(-dt / 0.9) * smoothstep(0.0, 0.03, dt) * HM_CHIME[iCh].z;
+			struck += e * (exp(-HmSq(dv / max(0.0030, pix * 1.2))) * 1.2 + step(dv, 0.0) * 0.30);
+		}
+	}
+	L += lerp(c.tint, HM_WHITE, 0.4) * struck * (0.35 + 0.65 * c.lumc) * c.inside;
+
+	float fruit = 0.0;
+	for (int iF = 0; iF < HM_FRUIT_NOTE_COUNT; ++iF)
+	{
+		float dt = t - HM_FRUIT_NOTE[iF].x;
+		if (dt > 0.0 && dt < 3.0)
+		{
+			float4 f = HM_FRUIT[int(HM_FRUIT_NOTE[iF].y + 0.5)];
+			float2 qf = float2(f.x * HM_ASPECT, f.y);
+			fruit += exp(-dt / 0.5) * exp(-dot(q - qf, q - qf) / HmSq(f.z * 1.4)) * HM_FRUIT_NOTE[iF].z;
+		}
+	}
+	L += HM_GOLD * c.mA.r * fruit * 1.8;
+
+	float bell = 0.0;
+	for (int iB = 0; iB < HM_BELL_COUNT; ++iB)
+	{
+		float dt = t - HM_BELL[iB].x;
+		if (dt > 0.0 && dt < 3.0)
+		{
+			float2 qb = float2(HM_BLOSSOM[int(HM_BELL[iB].y + 0.5)].x * HM_ASPECT, HM_BLOSSOM[int(HM_BELL[iB].y + 0.5)].y);
+			bell += exp(-dt / 0.5) * exp(-dot(q - qb, q - qb) / HmSq(0.04)) * HM_BELL[iB].z;
+		}
+	}
+	L += HM_WHITE * c.mB.a * bell * 1.6;
+
+	// the audience: a held key makes its fruit hum and glow, a released one is a stone in the water
+	float4 plucks[4] = { c.pl0, c.pl1, c.pl2, c.pl3 };
+	for (int iPl = 0; iPl < 4; ++iPl)
+	{
+		float4 e = plucks[iPl];
+		float dt = c.clock - e.z;
+		if (dt > 0.0 && dt < 3.0)
+		{
+			float4 f = HM_FRUIT[int(HM_PLUCK_SPOT[int(e.x + 0.5)].x + 0.5)];
+			float2 qf = float2(f.x * HM_ASPECT, f.y);
+			L += HM_GOLD * c.mA.r * exp(-dt / 0.6) * exp(-dot(q - qf, q - qf) / HmSq(f.z * 1.5)) * (1.2 + 1.6 * e.y);
+		}
+	}
+	if (c.hold.y > 0.001)
+	{
+		float4 fh = HM_FRUIT[int(HM_PLUCK_SPOT[int(c.hold.x + 0.5)].x + 0.5)];
+		float2 qh = float2(fh.x * HM_ASPECT, fh.y);
+		L += HM_GOLD * c.mA.r * exp(-dot(q - qh, q - qh) / HmSq(fh.z * 1.5)) * (0.5 + 2.0 * saturate(c.hold.y)) * c.inside;
+	}
+
+	// the two great strokes on the frame, and the key press answered at once
+	float rim = exp(-HmSq((HmBoxSdf(q, float2(0.0, 0.0), float2(HM_ASPECT, 1.0)) - 0.010) / max(0.0016, pix * 1.1)));
+	float flash = 1.2 * exp(-max(t, 0.0) / 0.3) * step(0.0, t);
+	for (int iBm = 0; iBm < HM_BOOM_COUNT; ++iBm)
+	{
+		float dt = t - HM_BOOM[iBm].x;
+		flash += step(0.0, dt) * exp(-max(dt, 0.0) / 0.6) * HM_BOOM[iBm].y;
+	}
+	L += lerp(HM_MOON, HM_WHITE, 0.5) * rim * flash * c.outside * c.showOn;
+
+	// asleep, the same water at a whisper; the show fades into it at the end
+	L *= lerp(1.0, 0.55, asleep) * lerp(curtain, 1.0, asleep);
+	return L;
+}
+
+#endif

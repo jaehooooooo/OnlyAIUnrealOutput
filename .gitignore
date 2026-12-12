@@ -74,3 +74,15 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+
+# Same build output and caches inside the nested projects (CLAUDE/, GPT/...)
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+
+# Debug symbols and packaged standalone players (rebuild from the editor)
+*.pdb
+**/Content/Paks/
+**/*-Player/
+*.log

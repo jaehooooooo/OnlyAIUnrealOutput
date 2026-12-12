@@ -1,0 +1,249 @@
+// HarmonyStill.ush
+//
+// Version 3 of the show: "Still life". The things in the picture have weight. Petals drop
+// from the painted blossoms, seeds from the lotus pod, fruit roll out of their places; they
+// meet the painted things on the way down, cross the lower edge of the picture into the
+// room and land on what is really there - the lower edge of the mounting board, the screws.
+// In the last act everything rises and circles the frame as a wreath; at the end it all
+// goes home.
+//
+// The falling is simulated on the CPU (Source/Harmony/HarmonyStillSim.cpp) and arrives here
+// as a small float texture:
+//   row 0: x, y, angle, size (0 = none)      row 1: kind, brightness, flutter, seed
+//   row 2: where something just landed: x, y, time, kind + strength
+
+#ifndef HARMONY_STILL_USH
+#define HARMONY_STILL_USH
+
+float3 HmShowStill(HmCtx c, Texture2D TexSim)
+{
+	float t = c.t;
+	float2 q = c.q;
+	float2 p = c.p;
+	float pix = c.pix;
+	float now = c.aux0.w;
+	float wind = c.aux0.x;
+	float pulse = c.aux0.y;
+	float wreath = c.aux0.z;
+	float3 L = float3(0.0, 0.0, 0.0);
+
+	float curtain = 1.0 - smoothstep(HM_SHOW_END - 3.5, HM_SHOW_END - 0.4, t);
+	float hush = 1.0 - 0.75 * smoothstep(HM_ACT_HARMONY - 1.5, HM_ACT_HARMONY - 0.5, t) * (1.0 - step(HM_ACT_HARMONY, t));
+	float harmonyOn = smoothstep(HM_ACT_HARMONY, HM_ACT_HARMONY + 1.5, t) * (1.0 - smoothstep(HM_ACT_AFTERGLOW + 1.0, HM_ACT_AFTERGLOW + 6.0, t));
+	float show = c.showOn * curtain;
+
+	// dark paint needs more light than pale paint to show the same shape
+	float lift = 1.0 / (0.30 + 0.85 * c.lumc);
+	float3 paintTone = c.tint * (0.10 + 0.95 * c.lumc + 0.40 * c.mA.a);
+
+	// ------------------------------------------------------------------
+	// A low pool of moonlight that keeps to whatever is letting go: the flowers, then the
+	// pod and the bowls, and in the last act the whole picture.
+	// ------------------------------------------------------------------
+	float2 pool = lerp(float2(1.06, 0.50), float2(0.80, 0.58), smoothstep(HM_ACT_ANSWER - 2.0, HM_ACT_ANSWER + 3.0, t));
+	pool = lerp(pool, float2(0.5 * HM_ASPECT, 0.5), harmonyOn);
+	float poolR = lerp(0.34, 0.95, harmonyOn);
+	float poolLight = exp(-dot(q - pool, q - pool) / HmSq(poolR)) * smoothstep(HM_ACT_TUNING, HM_ACT_TUNING + 4.0, t);
+	L += paintTone * poolLight * (0.20 + 0.16 * harmonyOn + 0.22 * pulse) * hush * c.inside;
+
+	// the blossoms themselves, and the pod when the bowls ring
+	float bell = 0.0;
+	for (int iB = 0; iB < HM_BELL_COUNT; ++iB)
+	{
+		float dt = t - HM_BELL[iB].x;
+		if (dt > 0.0 && dt < 4.0)
+		{
+			float2 qb = float2(HM_BLOSSOM[int(HM_BELL[iB].y + 0.5)].x * HM_ASPECT, HM_BLOSSOM[int(HM_BELL[iB].y + 0.5)].y);
+			bell += exp(-dt / 0.7) * exp(-dot(q - qb, q - qb) / HmSq(0.05));
+		}
+	}
+	float chime = 0.0;
+	float3 vesselRing = float3(0.0, 0.0, 0.0);
+	for (int iCh = 0; iCh < HM_CHIME_COUNT; ++iCh)
+	{
+		float dt = t - HM_CHIME[iCh].x;
+		if (dt > 0.0 && dt < 5.0)
+		{
+			float e = exp(-dt / 1.1) * smoothstep(0.0, 0.04, dt) * HM_CHIME[iCh].z;
+			chime += e;
+			int v = int(HM_CHIME[iCh].y + 0.5);
+			float dv = (v == 0) ? c.dA.y : ((v == 1) ? c.dA.z : ((v == 2) ? c.dA.w : c.dB.x));
+			vesselRing += e * (step(dv, 0.0) * 0.55 + exp(-HmSq(dv / max(0.0030, pix * 1.2))) * 1.1);
+		}
+	}
+	L += HM_WHITE * c.mB.a * (0.34 + 1.5 * saturate(bell) + 0.25 * abs(wind)) * lift * 0.55 * show * hush;
+	float2 qPod = float2(HM_LOTUS_POD.x * HM_ASPECT, HM_LOTUS_POD.y);
+	L += lerp(HM_GOLD, HM_WHITE, 0.5) * exp(-dot(q - qPod, q - qPod) / HmSq(0.045)) * (0.10 + 0.9 * saturate(chime)) * (0.3 + c.lumc) * step(HM_ACT_ANSWER - 0.2, t) * show * c.inside;
+	L += paintTone * vesselRing * 0.55 * show * hush * c.inside;
+
+	// the fruit that sound
+	float fruit = 0.0;
+	for (int iF = 0; iF < HM_FRUIT_NOTE_COUNT; ++iF)
+	{
+		float dt = t - HM_FRUIT_NOTE[iF].x;
+		if (dt > 0.0 && dt < 3.0)
+		{
+			float4 f = HM_FRUIT[int(HM_FRUIT_NOTE[iF].y + 0.5)];
+			float2 qf = float2(f.x * HM_ASPECT, f.y);
+			fruit += exp(-dt / 0.6) * exp(-dot(q - qf, q - qf) / HmSq(f.z * 1.4)) * HM_FRUIT_NOTE[iF].z;
+		}
+	}
+	L += HM_GOLD * c.mA.r * fruit * 1.9 * show;
+
+	// the cello breathes the wind out: its strings shake, its body warms
+	L += HmStringsLight(c, 1.0) * show;
+	L += lerp(c.tint, HM_GOLD, 0.2) * c.mB.r * saturate(abs(wind) * 1.6) * (0.10 + 0.45 * c.lumc) * (1.0 - step(HM_ACT_HARMONY, t)) * show;
+
+	// ------------------------------------------------------------------
+	// Moonlight collects in the bowls like water: every seed that drops in raises it
+	// ------------------------------------------------------------------
+	float3 fill = c.aux1.xyz;
+	float dVessel[3] = { c.dA.y, c.dA.z, c.dA.w };
+	for (int iV = 0; iV < 3; ++iV)
+	{
+		if (fill[iV] > 0.004 && dVessel[iV] < 0.004)
+		{
+			float4 box = HM_BOX[1 + iV];
+			float surface = lerp(box.w, box.y + 0.012, saturate(fill[iV]) * 0.9) + 0.0035 * sin(p.x * 70.0 + c.clock * 2.4) * sin(c.clock * 1.1 + float(iV));
+			float under = smoothstep(surface - 0.003, surface + 0.003, p.y) * step(dVessel[iV], 0.0);
+			float skin = exp(-HmSq((p.y - surface) / max(0.0035, pix * 1.3))) * step(dVessel[iV], 0.002);
+			L += HM_MOON * (under * (0.30 + 0.55 * c.lumc) + skin * 0.9) * (0.55 + 0.45 * saturate(fill[iV])) * show * hush * c.inside;
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// The two ledges: a hair of light on the lower edge of the picture and of the board
+	// ------------------------------------------------------------------
+	float w0 = max(0.0014, pix * 1.0);
+	float sill = exp(-HmSq((p.y - 1.0) / w0)) * step(-0.005, p.x) * step(p.x, 1.005);
+	float boardEdge = exp(-HmSq((p.y - HM_BOARD.w) / w0)) * step(HM_BOARD.x, p.x) * step(p.x, HM_BOARD.z);
+	L += HM_MOON * (sill * 0.16 + boardEdge * 0.22) * smoothstep(HM_ACT_TUNING, HM_ACT_TUNING + 3.0, t) * show * hush;
+
+	// ------------------------------------------------------------------
+	// Where something has just landed: the paint it touched lights up, a hard knock rings
+	// ------------------------------------------------------------------
+	[loop]
+	for (int iI = 0; iI < 32; ++iI)
+	{
+		float4 im = TexSim.Load(int3(iI, 2, 0));
+		float age = now - im.z;
+		if (age < 0.0 || age > 3.0)
+		{
+			continue;
+		}
+		float2 d = q - im.xy;
+		float dd = dot(d, d);
+		if (dd > 0.09)
+		{
+			continue;
+		}
+		float kind = floor(im.w);
+		float s = frac(im.w) / 0.9;
+		float dist = sqrt(dd);
+		if (kind < 0.5)
+		{
+			// a petal settling: a breath of light on what it touched
+			float g = exp(-dd / HmSq(0.030 + 0.03 * age)) * exp(-age / 0.9) * s;
+			L += (paintTone * lift * 0.9 * c.inside + HM_WHITE * 0.35 * c.outside * c.wallGain) * g;
+		}
+		else if (kind < 1.5)
+		{
+			float r = 0.010 + 0.055 * age;
+			float ring = 0.45 * exp(-HmSq((dist - r) / (0.0025 + 0.02 * r))) * exp(-age / 0.40) * s;
+			float flash = exp(-dd / HmSq(0.022)) * exp(-age / 0.18) * s;
+			L += (paintTone * lift * 1.2 * c.inside + lerp(HM_GOLD, HM_WHITE, 0.55) * 0.50 * c.outside * c.wallGain) * (ring + flash * 1.4);
+		}
+		else if (kind < 2.5)
+		{
+			// into a bowl: rings on the water, and the bowl answers
+			float r = 0.008 + 0.045 * age;
+			float ring = 0.6 * exp(-HmSq((dist - r) / (0.0025 + 0.02 * r))) * exp(-age / 0.6) * s;
+			L += HM_MOON * (ring * 1.3 + exp(-dd / HmSq(0.03)) * exp(-age / 0.25)) * (0.4 + 0.8 * c.lumc) * c.inside;
+		}
+		else
+		{
+			// home again
+			float g = exp(-dd / HmSq(0.020 + 0.05 * age)) * exp(-age / 0.5) * s;
+			L += (lerp(HM_WHITE, HM_GOLD, 0.3) * (0.4 + c.lumc) * c.inside + HM_WHITE * 0.3 * c.outside * c.wallGain) * g * 1.1;
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// The falling things themselves
+	// ------------------------------------------------------------------
+	float aa = max(pix * 1.2, 0.0009);
+	float3 things = float3(0.0, 0.0, 0.0);
+	[loop]
+	for (int i = 0; i < 256; ++i)
+	{
+		float4 a = TexSim.Load(int3(i, 0, 0));
+		if (a.w <= 0.0)
+		{
+			continue;
+		}
+		float2 d = q - a.xy;
+		float reach = a.w * 1.9 + aa;
+		if (abs(d.x) > reach || abs(d.y) > reach)
+		{
+			continue;
+		}
+		float4 b = TexSim.Load(int3(i, 1, 0));
+		float2 l = HmRot(d, -a.z);
+		if (b.x < 0.5)
+		{
+			// a petal: a pointed oval, thinner as it turns edge-on
+			float wide = a.w * (0.36 + 0.34 * abs(b.z));
+			float2 e = float2(l.x / a.w, l.y / wide);
+			e.y *= 1.0 + 0.24 * e.x; // a little narrower towards the tip
+			float shape = length(e);
+			float m = 1.0 - smoothstep(1.0 - aa / wide, 1.0 + aa / wide, shape);
+			float vein = 0.80 + 0.20 * exp(-HmSq(l.y / (wide * 0.3)));
+			float3 col = lerp(float3(1.0, 0.97, 0.93), float3(0.80, 0.90, 1.0), 0.35 * (1.0 - abs(b.z)));
+			things += col * m * vein * b.y;
+			things += col * exp(-dot(d, d) / HmSq(a.w * 1.1)) * 0.10 * b.y;
+		}
+		else if (b.x < 1.5)
+		{
+			float dist = length(d);
+			float m = 1.0 - smoothstep(a.w - aa, a.w + aa, dist);
+			things += lerp(HM_GOLD, HM_WHITE, 0.25) * m * b.y * 1.25;
+			things += HM_GOLD * exp(-dot(d, d) / HmSq(a.w * 2.2)) * 0.30 * b.y;
+		}
+		else
+		{
+			// a fruit: a small golden ball, lit from the upper left, with a stalk mark that shows it rolling
+			float dist = length(d);
+			float m = 1.0 - smoothstep(a.w - aa, a.w + aa, dist);
+			float shade = 0.55 + 0.45 * saturate(1.0 - length(d - float2(-0.35, -0.38) * a.w) / (a.w * 1.5));
+			float mark = 1.0 - 0.55 * exp(-dot(l - float2(0.45 * a.w, 0.0), l - float2(0.45 * a.w, 0.0)) / HmSq(a.w * 0.24));
+			float rimLight = exp(-HmSq((dist - a.w * 0.92) / (a.w * 0.12))) * 0.35;
+			things += lerp(HM_GOLD, HM_AMBER, 0.25) * m * (shade * mark + rimLight) * b.y * 1.15;
+		}
+	}
+	// over the picture a thing is a patch of light on paint; over the board and the wall it is itself
+	L += things * (c.inside * (0.45 + 0.55 * lift * (0.25 + c.lumc)) + c.outside * (0.55 + 0.45 * c.wallGain)) * (0.85 + 0.35 * pulse * wreath);
+
+	// the wreath's passage warms the board it circles
+	float2 dBox = max(abs(q - float2(0.5 * HM_ASPECT, 0.5)) - float2(0.5 * HM_ASPECT, 0.5), 0.0);
+	float band = exp(-HmSq((length(dBox) - 0.17) / 0.10));
+	L += lerp(HM_MOON, HM_WHITE, 0.4) * band * wreath * (0.008 + 0.030 * pulse) * c.outside * c.wallGain * curtain;
+
+	// the key press is answered at once on the frame
+	float start = exp(-max(t, 0.0) / 0.3) * step(0.0, t);
+	float rim = exp(-HmSq((HmBoxSdf(q, float2(0.0, 0.0), float2(HM_ASPECT, 1.0)) - 0.010) / max(0.0016, pix * 1.1)));
+	L += lerp(HM_MOON, HM_WHITE, 0.5) * rim * (1.2 * start + 0.25 * pulse * wreath) * c.outside * show;
+
+	// ---- asleep: only the blossoms keep a little light, and a petal falls now and then ----
+	float idleMix = max(c.idleK, c.showOn * smoothstep(HM_SHOW_END - 5.0, HM_SHOW_END - 0.4, t));
+	if (idleMix > 0.001)
+	{
+		float breathe = 0.5 + 0.5 * sin(c.clock * 0.55);
+		float3 idleL = HM_WHITE * c.mB.a * (0.16 + 0.10 * breathe) * lift * 0.5;
+		idleL += paintTone * exp(-dot(q - float2(1.06, 0.50), q - float2(1.06, 0.50)) / HmSq(0.36)) * (0.07 + 0.04 * breathe) * c.inside;
+		idleL += HM_MOON * (sill * 0.06 + boardEdge * 0.09);
+		L += idleL * idleMix;
+	}
+	return L;
+}
+
+#endif

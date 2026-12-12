@@ -1,0 +1,1150 @@
+// HarmonyStage.ush
+//
+// The whole projection show, evaluated per projector pixel.
+//
+// Every pixel is first taken through the calibration homography onto the plane of the
+// wall, in "painting coordinates": p = (0,0) is the top-left corner of the printed image,
+// (1,1) its bottom-right. Outside 0..1 is the mat, then the wall. Light is authored in that
+// space, so a circle drawn here is a circle on the wall even when the projector is off-axis,
+// and anything aimed at a fruit lands on the fruit.
+//
+// What is returned is the light the projector should emit (linear), driven by the score in
+// HarmonyScore.ush - the same data the music is rendered from.
+
+#ifndef HARMONY_STAGE_USH
+#define HARMONY_STAGE_USH
+
+#include "/Project/HarmonyScore.ush"
+#include "/Project/HarmonyGeom.ush"
+#include "/Project/HarmonyInks.ush"
+
+#define HM_ASPECT 1.25
+#define HM_PI 3.14159265
+#define HM_TAU 6.2831853
+
+static const float3 HM_MOON = float3(0.50, 0.70, 1.00);
+static const float3 HM_DEEP = float3(0.10, 0.24, 0.70);
+static const float3 HM_GOLD = float3(1.00, 0.60, 0.18);
+static const float3 HM_AMBER = float3(1.00, 0.44, 0.12);
+static const float3 HM_WHITE = float3(1.00, 0.96, 0.88);
+static const float3 HM_LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The mounting board around the print, in painting coordinates (measured from the photo).
+static const float4 HM_BOARD = float4(-0.214, -0.254, 1.203, 1.286);
+
+float HmHash(float n)
+{
+	return frac(sin(n * 127.1 + 1.7) * 43758.5453);
+}
+
+float HmHash2(float2 v)
+{
+	return frac(sin(dot(v, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float HmNoise(float2 v)
+{
+	float2 i = floor(v);
+	float2 f = frac(v);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = HmHash2(i);
+	float b = HmHash2(i + float2(1, 0));
+	float c = HmHash2(i + float2(0, 1));
+	float d = HmHash2(i + float2(1, 1));
+	return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float HmFbm(float2 v)
+{
+	float s = 0.0;
+	float a = 0.5;
+	for (int o = 0; o < 4; ++o)
+	{
+		s += a * HmNoise(v);
+		v = v * 2.03 + 17.7;
+		a *= 0.5;
+	}
+	return s;
+}
+
+float HmSq(float x)
+{
+	return x * x;
+}
+
+// Signed distance to an axis-aligned box given by min/max corners (negative inside).
+float HmBoxSdf(float2 v, float2 lo, float2 hi)
+{
+	float2 c = (lo + hi) * 0.5;
+	float2 h = (hi - lo) * 0.5;
+	float2 d = abs(v - c) - h;
+	return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+// Keeps colour while rolling bright values off softly instead of clipping.
+float3 HmSoftClip(float3 c)
+{
+	float m = max(c.r, max(c.g, c.b));
+	float k = 0.72;
+	float y = (m < k) ? m : k + (1.0 - k) * (1.0 - exp(-(m - k) / (1.0 - k)));
+	return c * (y / max(m, 1e-5));
+}
+
+// The display wants sRGB-encoded values; the canvas writes the material output as it is.
+float3 HmEncode(float3 c)
+{
+	c = saturate(c);
+	float3 lo = c * 12.92;
+	float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+	return lerp(hi, lo, step(c, 0.0031308));
+}
+
+// Height of line k (0..4) of the stave that flows across the wall, at wall position x.
+float HmStaveY(float x, float k, float t, float swell)
+{
+	float yc = 0.50 + 0.21 * sin(x * 1.25 - t * 0.33) + 0.07 * sin(x * 3.1 + t * 0.52);
+	float gap = (0.046 + 0.016 * sin(x * 0.8 + t * 0.41)) * swell;
+	return yc + (k - 2.0) * gap + 0.010 * sin(x * 7.0 + t * 1.9 + k * 1.3) * swell;
+}
+
+float2 HmRot(float2 v, float a)
+{
+	float c = cos(a);
+	float sn = sin(a);
+	return float2(c * v.x - sn * v.y, sn * v.x + c * v.y);
+}
+
+float HmSegment(float2 v, float2 a, float2 b)
+{
+	float2 ab = b - a;
+	float h = saturate(dot(v - a, ab) / max(dot(ab, ab), 1e-6));
+	return length(v - a - ab * h);
+}
+
+float2 HmBezier(float2 a, float2 b, float2 c, float s)
+{
+	float i = 1.0 - s;
+	return a * (i * i) + b * (2.0 * i * s) + c * (s * s);
+}
+
+// Where the lamp hangs at show time t (painting coordinates). It lifts out of the lotus pod
+// and goes to whatever is sounding: left to the cello, back across the bowls to the flowers,
+// then up above the frame for the last act, and home.
+static const float3 HM_LAMP_KEY[8] = {
+	float3(15.0, 0.6584, 0.2354),
+	float3(21.0, 0.400, 0.200),
+	float3(31.0, 0.300, 0.300),
+	float3(39.0, 0.600, 0.360),
+	float3(46.0, 0.820, 0.300),
+	float3(50.5, 0.500, -0.130),
+	float3(63.5, 0.500, -0.130),
+	float3(70.5, 0.6584, 0.2354)
+};
+
+float2 HmLampPath(float t)
+{
+	float2 pos = HM_LAMP_KEY[0].yz;
+	for (int i = 0; i < 7; ++i)
+	{
+		pos = lerp(pos, HM_LAMP_KEY[i + 1].yz, smoothstep(HM_LAMP_KEY[i].x, HM_LAMP_KEY[i + 1].x, t));
+	}
+	return pos;
+}
+
+// Where the lamp is pointed: the middle of the round patch it lights. It follows what is
+// sounding (the cello, then the bowls, then the flowers) and in the last act takes in the
+// whole frame.
+static const float3 HM_SPOT_KEY[8] = {
+	float3(15.0, 0.6584, 0.2354),
+	float3(21.0, 0.250, 0.560),
+	float3(31.0, 0.220, 0.620),
+	float3(39.0, 0.520, 0.740),
+	float3(46.0, 0.840, 0.580),
+	float3(50.5, 0.500, 0.470),
+	float3(63.5, 0.500, 0.470),
+	float3(70.5, 0.6584, 0.2354)
+};
+
+float2 HmSpotPath(float t)
+{
+	float2 pos = HM_SPOT_KEY[0].yz;
+	for (int i = 0; i < 7; ++i)
+	{
+		pos = lerp(pos, HM_SPOT_KEY[i + 1].yz, smoothstep(HM_SPOT_KEY[i].x, HM_SPOT_KEY[i + 1].x, t));
+	}
+	return pos;
+}
+
+float HmIn01(float2 v)
+{
+	// soft at the picture's border, so a shadow never ends in a ruled line
+	return smoothstep(0.0, 0.03, min(min(v.x, v.y), min(1.0 - v.x, 1.0 - v.y)));
+}
+
+// One wave front that left an outline `age` seconds ago: a thin line of light wherever the
+// distance to that outline equals how far the wave has run, so the wave has the shape of the
+// thing it came from. `wake` is what it leaves on the paint it has already crossed.
+float HmFront(float d, float age, float speed, float reach, out float wake)
+{
+	float r = speed * max(age, 0.0);
+	float w = 0.0045 + 0.012 * r;
+	float x = (d - r) / w; // > 0 ahead of the front
+	float live = step(0.0, age) * exp(-r / reach);
+	float behind = (r - d) / speed;
+	wake = live * step(-0.01, d) * saturate(behind / 0.12) * exp(-max(behind, 0.0) / 1.5);
+	// a clean leading edge with a short soft tail behind it, like a ripple of light
+	float crest = (x > 0.0) ? exp(-x * x) : (0.55 * exp(-x * x) + 0.45 * exp(x / 3.5));
+	return crest * live * step(-0.004, d);
+}
+
+// What every version of the show knows about the projector pixel it is lighting.
+struct HmCtx
+{
+	float2 p;        // painting coordinates: (0,0)-(1,1) is the printed image
+	float2 q;        // the same, isotropic: one unit = the painting's height
+	float2 uv;       // projector frame 0..1
+	float4 viewSize;
+	float pix;       // size of a projector pixel on the wall, painting heights
+	float t;         // show time (-100 while idle)
+	float clock;     // seconds since launch
+	float idleK;     // 1 = asleep
+	float showOn;
+	float inside;    // 1 on the printed image
+	float outside;
+	float insideD;
+	float boardD;    // signed distance to the edge of the mounting board (painting units, not isotropic)
+	float onBoard;
+	float wallGain;  // evens out the white board against the wallpaper
+	float lod;
+	float lodD;
+	float3 paint;    // the painting's own colour here
+	float3 tint;     // its hue, for light that should bring the paint out
+	float lumc;
+	float4 mA;       // gold, white, dark, edge
+	float4 mB;       // cello, vessels, figure, blossoms
+	float4 field;    // outline distance, angle round the object, relief, object id
+	float2 slope;
+	float4 dA;       // distance to cello, bowl, cup, plate
+	float4 dB;       // distance to vase, figure, flowers, any of them
+	float2 uvD;      // where this point is in the wide fields (picture + wall)
+	float4 pl0, pl1, pl2, pl3; // audience notes: spot, strength, clock time, seed
+	float4 hold;     // spot, charge
+	float4 modeP;    // version, sim width, sim height, sim count
+	float4 aux0, aux1, aux2;
+};
+
+// The five painted strings, shaking where they are painted. Shared by the later versions.
+float3 HmStringsLight(HmCtx c, float level)
+{
+	float2 p = c.p;
+	if (p.y <= 0.0 || p.y >= HM_STRING_V_END + 0.01 || p.x < 0.08 || p.x > 0.26 || c.inside < 0.01)
+	{
+		return float3(0.0, 0.0, 0.0);
+	}
+	float amp[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	[loop]
+	for (int i = 0; i < HM_BOW_COUNT; ++i)
+	{
+		float4 b = HM_BOW[i];
+		float dt = c.t - b.x;
+		if (dt > 0.0 && dt < b.y + 2.0)
+		{
+			float kind = HM_BOW_INFO[i].x;
+			float gate = smoothstep(0.0, (kind < 0.5) ? 0.9 : 0.3, dt) * (1.0 - smoothstep(b.y, b.y + 1.2, dt)) * b.w;
+			amp[int(b.z + 0.5)] += gate;
+		}
+	}
+	for (int j = 0; j < HM_STRING_PLUCK_COUNT; ++j)
+	{
+		float4 sp = HM_STRING_PLUCK[j];
+		float dt = c.t - sp.x;
+		if (dt > 0.0)
+		{
+			amp[int(sp.y + 0.5)] += sp.z * exp(-dt / 1.5) * smoothstep(0.0, 0.03, dt);
+		}
+	}
+	float climb = smoothstep(0.04, 0.13, p.y) * (1.0 - smoothstep(HM_STRING_V_END - 0.05, HM_STRING_V_END, p.y));
+	float3 sum = float3(0.0, 0.0, 0.0);
+	for (int k = 0; k < 5; ++k)
+	{
+		float a = saturate(amp[k]);
+		if (a > 0.002)
+		{
+			float u0 = HM_STRING_U0 + HM_STRING_DU * float(k) + HM_STRING_SLOPE * p.y;
+			float span = sin(HM_PI * saturate(p.y / HM_STRING_V_END));
+			float wob = sin(c.clock * (46.0 + 9.0 * float(k)) + float(k) * 2.1) * sin(p.y * (38.0 + 11.0 * float(k)) - c.clock * 7.0);
+			float du = (p.x - u0 - a * 0.0085 * span * wob) * HM_ASPECT;
+			float w = max(0.0011, c.pix * 0.9);
+			sum += lerp(HM_WHITE, HM_GOLD, 0.25) * exp(-HmSq(du / w)) * (0.25 + 0.95 * a);
+			sum += HM_MOON * exp(-HmSq(du / (w * 5.0))) * 0.10 * a;
+		}
+	}
+	return sum * climb * level * c.inside;
+}
+
+#include "/Project/HarmonyPrint.ush"
+#include "/Project/HarmonyStill.ush"
+#include "/Project/HarmonyTide.ush"
+
+float3 HarmonyStage(
+	float2 UV, float4 ViewSize, float3 HA, float3 HB, float3 HC,
+	float4 TimeA, float4 Ctrl, float4 SimRect,
+	float4 Pl0, float4 Pl1, float4 Pl2, float4 Pl3,
+	float4 HoldP, float4 Mk0, float4 Mk1, float4 Mk2, float4 Mk3, float4 Mk4, float4 Mk5, float4 Mk6, float4 Mk7,
+	float4 ModeP, float4 Aux0, float4 Aux1, float4 Aux2,
+	Texture2D TexPaint, SamplerState SmpPaint,
+	Texture2D TexMaskA, SamplerState SmpMaskA,
+	Texture2D TexMaskB, SamplerState SmpMaskB,
+	Texture2D TexField, SamplerState SmpField,
+	Texture2D TexDistA, SamplerState SmpDistA,
+	Texture2D TexDistB, SamplerState SmpDistB,
+	Texture2D TexGlow, SamplerState SmpGlow,
+	Texture2D TexWall, SamplerState SmpWall,
+	Texture2D TexInkA, SamplerState SmpInkA,
+	Texture2D TexInkB, SamplerState SmpInkB,
+	Texture2D TexSim, SamplerState SmpSim)
+{
+	// ------------------------------------------------------------------
+	// Projector pixel -> wall plane
+	// ------------------------------------------------------------------
+	float3 px = float3(UV * ViewSize.xy, 1.0);
+	float3 hp = float3(dot(HA, px), dot(HB, px), dot(HC, px));
+	float front = step(1e-5, hp.z);
+	float2 p = clamp(hp.xy / max(hp.z, 1e-5), -9.0, 10.0);
+	float2 q = float2(p.x * HM_ASPECT, p.y); // isotropic: one unit = the painting's height
+	float pix = clamp(max(length(ddx(q)), length(ddy(q))), 0.0004, 0.01);
+
+	float t = TimeA.x;
+	float clock = TimeA.y;
+	float idleK = TimeA.z;
+	float showOn = step(0.5, TimeA.w);
+	if (showOn < 0.5)
+	{
+		t = -100.0;
+	}
+
+	float2 edgeDist = min(p, 1.0 - p) * float2(HM_ASPECT, 1.0);
+	float insideD = min(edgeDist.x, edgeDist.y);
+	float inside = saturate(insideD / pix + 0.5);
+	float outside = 1.0 - inside;
+	float boardD = HmBoxSdf(p, HM_BOARD.xy, HM_BOARD.zw);
+	float onBoard = 1.0 - smoothstep(-0.01, 0.02, boardD);
+	// The white board throws back far more light than the wallpaper; even it out.
+	float wallGain = lerp(1.0, 0.62, onBoard);
+
+	float2 qCello = float2(HM_CELLO_CENTRE.x * HM_ASPECT, HM_CELLO_CENTRE.y);
+	float2 qMid = float2(0.5 * HM_ASPECT, 0.5);
+	float dCello = length(q - qCello);
+	float2 nCello = (q - qCello) / max(dCello, 1e-4);
+	float dMid = length(q - qMid);
+	float2 nMid = (q - qMid) / max(dMid, 1e-4);
+
+	// How far this point is from each thing in the picture (painting heights, negative inside
+	// it). Beyond the picture's edge the field is continued by the distance to that edge, so a
+	// wave that leaves the bowl in the shape of the bowl keeps going over the frame and the wall.
+	// The fields cover the picture plus a wide band of wall (1 height left and right, 0.75
+	// above and below).
+	float lodD = clamp(log2(pix * 720.0), 0.0, 4.0);
+	float2 uvD = float2((q.x + 1.0) / (HM_ASPECT + 2.0), (p.y + 0.75) / 2.5);
+	float2 pc = saturate(uvD);
+	float beyond = length((uvD - pc) * float2(HM_ASPECT + 2.0, 2.5));
+	float4 dA = TexDistA.SampleLevel(SmpDistA, pc, lodD) * 2.25 - 0.25 + beyond; // cello, bowl, cup, plate
+	float4 dB = TexDistB.SampleLevel(SmpDistB, pc, lodD) * 2.25 - 0.25 + beyond; // vase, figure, flowers, all
+	float dObj[7] = { dA.x, dA.y, dA.z, dA.w, dB.x, dB.y, dB.z };
+	float dAll = dB.w;
+	float waveS = 0.0; // every wave front, added up
+	float waveQ = 0.0; // and their squares: (S*S - Q) / 2 is what different fronts share where they cross
+
+	// ------------------------------------------------------------------
+	// Textures (sampled once, through the ripple displacement: as a wave passes, the
+	// projected picture slides a hair against the real one and the paint seems to move)
+	// ------------------------------------------------------------------
+	float2 ps = saturate(p);
+	float lod = clamp(log2(pix * 1024.0), 0.0, 5.0); // the picture textures are 1024 texels per unit
+	float3 paint = TexPaint.SampleLevel(SmpPaint, ps, lod).rgb;
+	float4 mA = TexMaskA.SampleLevel(SmpMaskA, ps, lod) * inside; // gold, white, dark, edge
+	float4 mB = TexMaskB.SampleLevel(SmpMaskB, ps, lod) * inside; // cello, vessels, figure, blossoms
+	float4 glowTex = TexGlow.SampleLevel(SmpGlow, saturate((p + 1.0) / 3.0), 0);
+
+	float lum = dot(paint, HM_LUMA);
+	float lumc = sqrt(saturate(lum));
+	float3 hue = paint / max(max(paint.r, max(paint.g, paint.b)), 0.045);
+	float3 tint = lerp(hue, HM_MOON, 0.22);
+
+	// Relief of the picture (plaster grain, paint edges, the objects standing proud) and the
+	// outline field.
+	float4 field = TexField.SampleLevel(SmpField, ps, lod);
+	float texel = max(1.5 / 1024.0, pix * 1.2);
+	float hX = TexField.SampleLevel(SmpField, saturate(ps + float2(texel / HM_ASPECT, 0.0)), lod).b;
+	float hY = TexField.SampleLevel(SmpField, saturate(ps + float2(0.0, texel)), lod).b;
+	float2 slope = float2(hX - field.b, hY - field.b);
+
+	float3 L = float3(0.0, 0.0, 0.0);
+	int hmMode = int(ModeP.x + 0.5);
+
+	HmCtx ctx;
+	ctx.p = p; ctx.q = q; ctx.uv = UV; ctx.viewSize = ViewSize;
+	ctx.pix = pix; ctx.t = t; ctx.clock = clock; ctx.idleK = idleK; ctx.showOn = showOn;
+	ctx.inside = inside; ctx.outside = outside; ctx.insideD = insideD; ctx.boardD = boardD;
+	ctx.onBoard = onBoard; ctx.wallGain = wallGain; ctx.lod = lod; ctx.lodD = lodD;
+	ctx.paint = paint; ctx.tint = tint; ctx.lumc = lumc; ctx.mA = mA; ctx.mB = mB; ctx.field = field; ctx.slope = slope;
+	ctx.dA = dA; ctx.dB = dB; ctx.uvD = uvD;
+	ctx.pl0 = Pl0; ctx.pl1 = Pl1; ctx.pl2 = Pl2; ctx.pl3 = Pl3; ctx.hold = HoldP;
+	ctx.modeP = ModeP; ctx.aux0 = Aux0; ctx.aux1 = Aux1; ctx.aux2 = Aux2;
+
+	[branch]
+	if (hmMode == 1)
+	{
+		L = HmShowPrint(ctx, TexInkA, SmpInkA, TexInkB, SmpInkB);
+	}
+	else if (hmMode == 2)
+	{
+		L = HmShowStill(ctx, TexSim);
+	}
+	else if (hmMode == 3)
+	{
+		L = HmShowTide(ctx, TexSim);
+	}
+	else
+	{
+	// ------------------------------------------------------------------
+	// The bowed notes: string amplitudes, waves in the shape of the cello, afterglow
+	// ------------------------------------------------------------------
+	float sAmp[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float sLit[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float sSpark[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float sPluck[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float bodyAmp = 0.0;
+	float ringCello = 0.0;
+	float afterglow = 0.0;
+	float2 disp = float2(0.0, 0.0);
+
+	[loop]
+	for (int iBow = 0; iBow < HM_BOW_COUNT; ++iBow)
+	{
+		float4 b = HM_BOW[iBow];
+		float kind = HM_BOW_INFO[iBow].x;
+		float dt = t - b.x;
+		if (dt > 0.0 && dt < b.y + 10.0)
+		{
+			float attack = (kind < 0.5) ? 0.9 : 0.3;
+			float release = (kind < 0.5) ? 1.6 : 0.9;
+			float gate = smoothstep(0.0, attack, dt) * (1.0 - smoothstep(b.y, b.y + release, dt)) * b.w;
+			float spark = exp(-HmSq((p.y - (HM_STRING_V_END - 1.7 * dt)) / 0.07)) * exp(-dt / 1.3) * b.w;
+			for (int k0 = 0; k0 < 5; ++k0)
+			{
+				float on = step(abs(b.z - float(k0)), 0.5);
+				sAmp[k0] += gate * on;
+				sSpark[k0] += spark * on;
+				sLit[k0] = max(sLit[k0], on * smoothstep(0.0, 1.2, dt));
+			}
+			bodyAmp += gate * ((kind > 1.5) ? 0.75 : 1.0);
+
+			// with every stroke a wave leaves the instrument, in the instrument's shape
+			float amp = b.w * ((kind < 0.5) ? 0.30 : ((kind < 1.5) ? 1.0 : 0.62));
+			float wk;
+			float fr = HmFront(dObj[0], dt, 0.46, 0.80, wk) * amp;
+			ringCello += fr;
+			waveS += fr;
+			waveQ += fr * fr;
+			afterglow += wk * amp;
+		}
+	}
+
+	float flashString = 0.0;
+	for (int iSp = 0; iSp < HM_STRING_PLUCK_COUNT; ++iSp)
+	{
+		float4 sp = HM_STRING_PLUCK[iSp];
+		float dt = t - sp.x;
+		if (dt > 0.0)
+		{
+			for (int k1 = 0; k1 < 5; ++k1)
+			{
+				float on = step(abs(sp.y - float(k1)), 0.5);
+				sPluck[k1] += on * sp.z * exp(-dt / 1.5) * smoothstep(0.0, 0.03, dt);
+			}
+			// each pluck also sends one slow wave out
+			float wk;
+			float fr = HmFront(dObj[0], dt, 0.38, 0.9, wk) * 0.6;
+			ringCello += fr;
+			waveS += fr;
+			waveQ += fr * fr;
+			afterglow += wk * 0.4;
+			flashString += exp(-dt / 0.4) * sp.z;
+		}
+	}
+
+	// The two great waves: the arrival of Harmony, and the last chord.
+	float shock = 0.0;
+	float shockGold = 0.0;
+	float chordPulse = 0.0;
+	float chordWave = 0.0;
+	for (int iBoom = 0; iBoom < HM_BOOM_COUNT; ++iBoom)
+	{
+		float4 bm = HM_BOOM[iBoom];
+		float dt = t - bm.x;
+		if (dt > 0.0 && dt < 6.0)
+		{
+			// the outline of the whole still life, growing
+			float wk;
+			float ring = HmFront(dAll, dt, 1.05, 1.5, wk) * bm.y;
+			shock += ring;
+			shockGold += ring * float(iBoom);
+			afterglow += wk * bm.y;
+		}
+	}
+	for (int iCh = 0; iCh < 5; ++iCh)
+	{
+		float dt = t - (HM_ACT_HARMONY + 4.0 * float(iCh));
+		if (dt > 0.0)
+		{
+			chordPulse += exp(-dt / 1.6) * smoothstep(0.0, 0.08, dt);
+			// Harmony: on each chord every thing in the picture sounds at once, each in its
+			// own shape, a breath apart like a spread chord. Their waves cross all over the
+			// picture and the wall.
+			if (dt < 9.0)
+			{
+				for (int kO = 0; kO < 7; ++kO)
+				{
+					float wk;
+					float fr = HmFront(dObj[kO], dt - 0.11 * float(kO), 0.40, 0.70, wk) * 0.62;
+					chordWave += fr;
+					waveS += fr;
+					waveQ += fr * fr;
+					afterglow += wk * 0.45;
+				}
+			}
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// The shape of the show
+	// ------------------------------------------------------------------
+	float harmonyFront = smoothstep(0.0, 0.5, (t - HM_ACT_HARMONY) * 1.45 - dMid);
+	float harmonyOn = smoothstep(HM_ACT_HARMONY, HM_ACT_HARMONY + 1.2, t);
+	float curtain = 1.0 - smoothstep(HM_ACT_AFTERGLOW + 3.0, HM_SHOW_END - 1.5, t);
+	// one held breath of near-darkness before the last act arrives
+	float hush = 1.0 - 0.92 * smoothstep(HM_ACT_HARMONY - 1.5, HM_ACT_HARMONY - 0.45, t) * (1.0 - step(HM_ACT_HARMONY, t));
+	float chimePulse = 0.0;
+	for (int iCp = 0; iCp < HM_CHIME_COUNT; ++iCp)
+	{
+		float dt = t - HM_CHIME[iCp].x;
+		if (dt > 0.0)
+		{
+			chimePulse += exp(-dt / 1.3) * smoothstep(0.0, 0.05, dt) * HM_CHIME[iCp].z;
+		}
+	}
+	chimePulse = saturate(chimePulse);
+
+	// ------------------------------------------------------------------
+	// The lamp. One light for the whole piece: the lotus pod lifts out of the picture and
+	// travels in front of it. The painted things are treated as paper cut-outs standing a
+	// little off the wall, so each throws a shadow that slides and grows as the lamp moves,
+	// across the picture, over the frame and onto the wall. While nothing plays, a far, faint
+	// moon does the same job.
+	// ------------------------------------------------------------------
+	float useIdle = saturate(max(max(1.0 - showOn, step(HM_SHOW_END - 5.5, t)), idleK));
+	float2 pLampShow = HmLampPath(t) + float2(0.012 * sin(t * 0.61), 0.008 * sin(t * 0.83 + 1.0)) * harmonyOn;
+	float2 pLampIdle = float2(1.55 + 0.35 * sin(clock * 0.045), -0.55 + 0.15 * cos(clock * 0.031));
+	float2 pLamp = lerp(pLampShow, pLampIdle, useIdle);
+	float2 qLamp = float2(pLamp.x * HM_ASPECT, pLamp.y);
+	float lampUp = smoothstep(HM_ACT_RESONANCE, HM_ACT_RESONANCE + 2.5, t);
+	float lampDown = 1.0 - smoothstep(HM_ACT_AFTERGLOW + 1.5, HM_ACT_AFTERGLOW + 8.0, t);
+	float voice = saturate(bodyAmp);
+	float lampLevel = lerp(0.20 + 0.62 * voice + 0.22 * chimePulse, 0.80 + 0.32 * saturate(chordPulse), harmonyOn);
+	float lampI = lampLevel * lampUp * lampDown * hush;
+	float lampR = lerp(0.95, 1.45, harmonyOn);
+	float liftShow = smoothstep(HM_ACT_RESONANCE, HM_ACT_RESONANCE + 5.0, t) * (1.0 - smoothstep(HM_ACT_AFTERGLOW + 1.0, HM_ACT_AFTERGLOW + 8.0, t)) * (1.0 + 0.12 * harmonyOn);
+	float lift = lerp(liftShow, 0.10, useIdle);
+	float chordIndex = clamp(floor((t - HM_ACT_HARMONY) / 4.0), 0.0, 4.0);
+	// moonlight throughout; it only loses a little of its blue as the last act climbs
+	// moonlight; in the last act each of the five chords has its own light, all of them
+	// colours that are in the print: moon blue, ultramarine, pale gold, blue again, warm white
+	static const float3 chordLight[5] = {
+		float3(0.72, 0.84, 1.00), float3(0.50, 0.66, 1.00), float3(1.00, 0.88, 0.62),
+		float3(0.62, 0.78, 1.00), float3(1.00, 0.95, 0.84) };
+	float chordT = (t - HM_ACT_HARMONY) / 4.0;
+	int chordA = int(clamp(floor(chordT), 0.0, 4.0));
+	int chordB = int(clamp(floor(chordT) + 1.0, 0.0, 4.0));
+	float3 chordCol = lerp(chordLight[chordA], chordLight[chordB], smoothstep(0.82, 1.0, frac(chordT)) * step(chordT, 4.0));
+	float3 lampCol = lerp(lerp(HM_MOON, float3(1.0, 1.0, 1.0), 0.18), chordCol, harmonyOn * curtain);
+
+	float3 kLayer = 1.0 + float3(0.80, 0.42, 0.62) * lift; // cello, vessels and figure, flowers
+	float2 toP = p - pLamp;
+	float2 sC = pLamp + toP / kLayer.x;
+	float2 sV = pLamp + toP / kLayer.y;
+	float2 sF = pLamp + toP / kLayer.z;
+	float4 mC = TexMaskB.SampleLevel(SmpMaskB, saturate(sC), max(lod, 2.6)) * HmIn01(sC);
+	float4 mV = TexMaskB.SampleLevel(SmpMaskB, saturate(sV), max(lod, 2.2)) * HmIn01(sV);
+	float4 mF = TexMaskB.SampleLevel(SmpMaskB, saturate(sF), max(lod, 1.6)) * HmIn01(sF);
+	float notPod = smoothstep(0.07, 0.11, length((sF - HM_LOTUS_POD) * float2(HM_ASPECT, 1.0)));
+	float shC = mC.r * (1.0 - mB.r);
+	float shV = max(mV.g, mV.b * 0.6) * (1.0 - max(mB.g, mB.b));
+	float shF = saturate(mF.a * 2.2) * notPod * (1.0 - mB.a);
+	float shadowK = lerp(0.88, 0.45, useIdle) * smoothstep(0.0, 0.05, lift);
+	float shade = (1.0 - shadowK * shC) * (1.0 - shadowK * 0.9 * shV) * (1.0 - shadowK * 0.8 * shF);
+
+	float dLamp = length(q - qLamp);
+	float fall = pow(1.0 + HmSq(dLamp / lampR), -1.15) * (1.0 - smoothstep(1.7 * lampR, 2.9 * lampR, dLamp));
+	// The lamp lights a round patch with a feathered rim, like a follow spot: a definite shape
+	// that travels, not a haze. It is small while the lamp wanders and opens over everything
+	// in the last act; the far idle moon has no rim at all.
+	float2 pSpot = HmSpotPath(t);
+	float spotOpen = smoothstep(HM_ACT_RESONANCE, HM_ACT_RESONANCE + 4.5, t) * (1.0 - smoothstep(HM_ACT_AFTERGLOW + 1.5, HM_ACT_AFTERGLOW + 7.5, t));
+	float spotR = lerp(0.20, lerp(0.60, 0.97, smoothstep(HM_ACT_HARMONY, HM_ACT_HARMONY + 2.5, t)), spotOpen);
+	spotR = lerp(spotR, 30.0, useIdle);
+	float spot = 1.0 - smoothstep(spotR * 0.80, spotR, length(q - float2(pSpot.x * HM_ASPECT, pSpot.y)));
+	float2 toLamp = (qLamp - q) / max(dLamp, 1e-3);
+	float relief = clamp(1.0 - 16.0 * dot(slope, toLamp) * smoothstep(0.02, 0.2, dLamp), 0.35, 2.2);
+
+	// The painting under the lamp, in its own colours: bright paint takes more light than
+	// dark paint, the plaster catches it on the side that faces the lamp.
+	float3 paintTone = tint * lerp(float3(1.0, 1.0, 1.0), lampCol, 0.5) * (0.14 + 1.0 * lumc);
+	// The lamp is kept low: it shows where the light is and throws the shadows, but the picture
+	// stays mostly dark so that what the sounds do to it can be seen.
+	L += paintTone * lampI * fall * lerp(0.07, 1.0, spot) * shade * relief * lerp(0.20, 0.26, harmonyOn) * inside;
+	// What the waves leave behind: paint that a wave has crossed glows in its own colours and
+	// sinks back into the dark. This, not the lamp, is what uncovers the picture.
+	float wakeLit = 1.0 - exp(-afterglow * 1.15);
+	// The picture's own line work (cracks in the plaster, the edges of every shape) takes more
+	// of it than the flat paint, so what glows is the drawing, not a lit rectangle.
+	float3 wakeTone = tint * (0.05 + 0.58 * lumc + 1.25 * mA.a);
+	L += wakeTone * wakeLit * lerp(0.62, 0.44, harmonyOn) * hush * inside;
+	// in the last act the whole room of the picture is awake as well
+	L += tint * (0.20 + 0.95 * lumc) * 0.07 * harmonyFront * curtain * hush * inside;
+
+	// The same lamp on the mat and the wall: a pool of light with the shadows lying in it.
+	// It stays close to the frame (wider to the sides than above and below) and is gone long
+	// before the edge of the projector's raster, so no lit rectangle ever shows on the wall.
+	float2 dBox = max(abs(q - qMid) - float2(0.5 * HM_ASPECT, 0.5), 0.0);
+	float2 rho = float2(1.00, 0.62);
+	float pool = exp(-(HmSq(dBox.x / rho.x) + HmSq(dBox.y / rho.y))) * spot;
+	// everything else that leaves the frame (rings, lines, sparks) thins out the same way
+	float wallEnv = exp(-(HmSq(dBox.x / 0.72) + HmSq(dBox.y / 0.42)));
+	float wallLevel = lerp(0.13, 0.17, harmonyOn);
+	float drift = 0.85 + 0.25 * HmFbm(q * 1.7 + float2(clock * 0.045, -clock * 0.03));
+	L += lampCol * lampI * fall * shade * wallLevel * pool * drift * outside * wallGain;
+
+	// The lamp itself: the face of the lotus pod, small while it travels, a moon in the last act.
+	float lampShow = lampUp * lampDown * hush;
+	if (lampShow > 0.001)
+	{
+		float2 qPodHome = float2(HM_LOTUS_POD.x * HM_ASPECT, HM_LOTUS_POD.y);
+		float zoom = lerp(1.0, 0.60, smoothstep(HM_ACT_RESONANCE, HM_ACT_RESONANCE + 4.0, t));
+		zoom = lerp(zoom, 1.9, smoothstep(HM_ACT_HARMONY - 0.5, HM_ACT_HARMONY + 3.5, t));
+		zoom = lerp(zoom, 1.0, smoothstep(HM_ACT_AFTERGLOW + 0.5, HM_ACT_AFTERGLOW + 7.5, t));
+		float2 dM = q - qLamp;
+		float rM = length(dM);
+		float discR = 0.050 * zoom;
+		if (rM < discR * 7.0)
+		{
+			float2 qsrc = qPodHome + dM / zoom;
+			float2 psrc = float2(qsrc.x / HM_ASPECT, qsrc.y);
+			float podLum = sqrt(saturate(dot(TexPaint.SampleLevel(SmpPaint, saturate(psrc), max(lod - 1.0, 0.0)).rgb, HM_LUMA)));
+			float aaM = max(pix * 1.5, 0.002);
+			float disc = 1.0 - smoothstep(discR - aaM, discR + aaM, rM);
+			float halo = exp(-max(rM - discR, 0.0) / (0.045 * zoom)) * (1.0 - disc);
+			float corona = exp(-HmSq((rM - discR * 1.75) / max(pix * 1.3, 0.0018)));
+			float3 lampFace = lampCol * (disc * (0.25 + 0.95 * podLum * podLum) * 1.35 + halo * 0.26 + corona * 0.55);
+			L += lampFace * lampShow * (0.45 + 0.55 * lampLevel) * (outside * wallGain + inside);
+		}
+	}
+
+	// The wave fronts themselves. On the paint they catch its edges and cracks, on the mat and
+	// the wall they are plain moonlight, thinning out with distance from the frame.
+	float3 ringPaint = tint * (0.35 + 1.35 * mA.a + 0.65 * lumc) * ringCello * 1.25;
+	float3 ringWall = HM_MOON * ringCello * 0.42 * wallGain;
+	L += ringPaint * inside + ringWall * wallEnv * outside;
+
+	float3 chordWaveCol = lerp(chordCol, HM_WHITE, 0.35);
+	L += chordWaveCol * chordWave * (inside * (0.30 + 1.1 * mA.a + 0.55 * lumc) + outside * 0.40 * wallEnv * wallGain) * curtain;
+
+	float3 shockTint = lerp(float3(0.55, 0.74, 1.0), float3(1.0, 0.72, 0.36), saturate(shockGold / max(shock, 1e-4)));
+	L += shockTint * shock * (inside * (0.35 + 0.8 * lumc + 0.8 * mA.a) + outside * 0.55 * wallEnv * wallGain);
+
+	// ------------------------------------------------------------------
+	// Outlines: the picture drawn in light, one thing at a time. Each tuning note draws one
+	// object from its foot to its top; when the line closes, the object wakes for a moment.
+	// Afterwards the lines stay as a faint drawing that answers the music, and the last five
+	// plucked notes rub them out again.
+	// ------------------------------------------------------------------
+	float oProg[7] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float oErase[7] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float oLit[7] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+	float oWake[7] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+	{
+		// which object each of the five tuning notes draws, and each of the five last plucks erases
+		static const int drawA[5] = { 1, 5, 2, 4, 6 };
+		static const int eraseA[5] = { 6, 4, 2, 5, 1 };
+		for (int iTr = 0; iTr < 5; ++iTr)
+		{
+			float dtD = t - HM_BOW[iTr].x;
+			float pr = saturate(dtD / 2.4);
+			pr = pr * pr * (3.0 - 2.0 * pr);
+			float wk = step(2.4, dtD) * exp(-max(dtD - 2.4, 0.0) / 1.3);
+			oProg[drawA[iTr]] = pr;
+			oWake[drawA[iTr]] = wk;
+			float dtE = t - HM_STRING_PLUCK[iTr].x;
+			float er = saturate((dtE - 0.5) / 2.2);
+			float fl = step(0.0, dtE) * exp(-max(dtE, 0.0) / 0.6);
+			oErase[eraseA[iTr]] = er;
+			oLit[eraseA[iTr]] += fl * 1.4;
+			if (drawA[iTr] == 2)
+			{
+				float pr3 = saturate((dtD - 0.8) / 2.4);
+				oProg[3] = pr3 * pr3 * (3.0 - 2.0 * pr3);
+				oWake[3] = step(3.2, dtD) * exp(-max(dtD - 3.2, 0.0) / 1.3);
+			}
+			if (eraseA[iTr] == 2)
+			{
+				oErase[3] = saturate((dtE - 0.9) / 2.2);
+				oLit[3] += fl * 1.4;
+			}
+		}
+		oLit[1] += 0.55 * voice + 0.6 * flashString;
+		oLit[6] += 0.35 * saturate(chordPulse) * harmonyOn;
+		for (int iCl = 0; iCl < HM_CHIME_COUNT; ++iCl)
+		{
+			float dtC = t - HM_CHIME[iCl].x;
+			if (dtC > 0.0 && dtC < 6.0)
+			{
+				oLit[int(HM_CHIME[iCl].y + 2.5)] += exp(-dtC / 1.1) * smoothstep(0.0, 0.03, dtC) * HM_CHIME[iCl].z * 1.3;
+			}
+		}
+	}
+	{
+		int oid = clamp(int(field.a * 6.0 + 0.5), 1, 6);
+		float sd = (field.r - 0.5) * 0.08; // painting heights; positive outside the object
+		float lw = max(0.0024, pix * 2.0);
+		float outline = exp(-HmSq(sd / lw));
+		float around = 1.0 - abs(2.0 * field.g - 1.0); // 0 under the object, 1 at its top
+		float pr = oProg[oid];
+		float er = oErase[oid];
+		float drawn = saturate((pr * 1.04 - around) / 0.02) * saturate((around - (er * 1.08 - 0.04)) / 0.02);
+		float head = exp(-HmSq((around - pr) / 0.035)) * step(0.001, pr) * step(pr, 0.999)
+			+ exp(-HmSq((around - er) / 0.035)) * step(0.001, er) * step(er, 0.999);
+		float lineBase = (0.12 + 0.30 * (1.0 - smoothstep(HM_ACT_RESONANCE - 1.0, HM_ACT_RESONANCE + 3.0, t)) + 0.06 * harmonyOn) * hush;
+		float lineLevel = lineBase + oLit[oid] * 0.85 + shock * 0.5;
+		float3 lineCol = lerp(HM_MOON, HM_WHITE, 0.65);
+		L += lineCol * (outline * (drawn * lineLevel + head * 1.5) + exp(-HmSq(sd / 0.010)) * drawn * oLit[oid] * 0.10) * inside;
+		float fillMask = (oid == 1) ? mB.r : ((oid == 6) ? mB.b : mB.g);
+		// the object itself, as a clean lit shape: when its outline closes, and whenever it sounds
+		L += tint * (0.25 + 0.95 * lumc) * fillMask * (oWake[oid] * 0.95 + oLit[oid] * 0.30 * drawn);
+	}
+
+	// ------------------------------------------------------------------
+	// Strings: the five painted strings, shaking where they are painted
+	// ------------------------------------------------------------------
+	float endFade = 1.0 - smoothstep(HM_SHOW_END - 4.0, HM_SHOW_END - 0.8, t);
+	float3 stringL = float3(0.0, 0.0, 0.0);
+	if (p.y < HM_STRING_V_END + 0.02 && p.y > 0.0)
+	{
+		float topFade = 1.0 - smoothstep(HM_STRING_V_END - 0.012, HM_STRING_V_END + 0.004, p.y);
+		float climb = smoothstep(0.04, 0.13, p.y) * inside; // they end at the nut, inside the picture
+		float widen = 1.0;
+		float fan = 1.0;
+		float w0 = max(0.0012, pix * 1.25);
+		for (int k2 = 0; k2 < 5; ++k2)
+		{
+			float fk = float(k2);
+			float u0 = HM_STRING_U0 + HM_STRING_DU * 2.0 + HM_STRING_SLOPE * p.y + HM_STRING_DU * (fk - 2.0) * fan;
+			float d = (p.x - u0) * HM_ASPECT;
+			float ad = abs(d);
+			float lobe = abs(sin(HM_PI * (HM_STRING_V_END - p.y) / (0.40 + 0.05 * fk)));
+			lobe = lerp(lobe, 1.0, 0.22);
+			float a = sAmp[k2];
+			float pl = sPluck[k2];
+			float A = (a * 0.0100 + pl * 0.0140) * lobe * widen * (0.85 + 0.15 * sin(t * 21.0 + fk * 1.9));
+			float core;
+			if (A > w0)
+			{
+				core = (ad < A)
+					? max(w0 * 1.15 / sqrt(max(A * A - d * d, w0 * w0)), 0.20)
+					: exp(-HmSq((ad - A) / w0));
+			}
+			else
+			{
+				core = exp(-HmSq(d / w0));
+			}
+			float halo = exp(-(d * d) / HmSq(0.0065 * widen));
+			float shimmer = 0.78 + 0.22 * sin((HM_STRING_V_END - p.y) * (58.0 + 9.0 * fk) - t * (8.0 + 2.0 * fk));
+			float bright = sLit[k2] * endFade * 0.035 + a * 1.25 + pl * 1.7 + sSpark[k2] * 1.6;
+			float3 col = lerp(HM_WHITE, HM_GOLD, 0.22 + 0.08 * fk);
+			stringL += col * (core * bright * shimmer + halo * (a * 0.16 + pl * 0.26 + sSpark[k2] * 0.20));
+		}
+		stringL *= topFade * climb;
+	}
+	L += stringL;
+
+	// The body of the instrument warms while it is being played.
+	float bodyRing = 0.72 + 0.28 * sin(dCello * 46.0 - t * 5.0);
+	float bodyLevel = saturate(bodyAmp) * 0.95 + flashString * 0.5;
+	L += lerp(HM_MOON, HM_WHITE, 0.8) * mB.r * bodyLevel * bodyRing * (0.30 + 0.9 * lumc) * 0.55;
+
+	// ------------------------------------------------------------------
+	// Bowls, cup, plate, vase: struck like bells
+	// ------------------------------------------------------------------
+	float vesselGlow = 0.0;
+	float rimFlash = 0.0;
+	float vesselRing = 0.0;
+	float afterglow2 = 0.0; // wakes of the later waves; the paint they cross was lit above from `afterglow`
+	[loop]
+	for (int iChime = 0; iChime < HM_CHIME_COUNT; ++iChime)
+	{
+		float4 c = HM_CHIME[iChime];
+		float dt = t - c.x;
+		if (dt > 0.0 && dt < 7.0)
+		{
+			int vi = int(c.y + 0.5);
+			float4 v = HM_VESSEL[vi];
+			float2 qv = float2(v.x * HM_ASPECT, v.y);
+			float isVase = step(2.5, c.y);
+			float2 qBody = lerp(qv + float2(0.0, 0.035), float2(0.871 * HM_ASPECT, 0.80), isVase);
+			float bodyR = lerp(0.085, 0.16, isVase);
+			float env = (1.0 - exp(-dt / 0.02)) * exp(-dt / 2.4) * c.z;
+			vesselGlow += env * exp(-dot(q - qBody, q - qBody) / HmSq(bodyR));
+			rimFlash += (1.0 - exp(-dt / 0.01)) * exp(-dt / 0.9) * c.z * exp(-dot(q - qv, q - qv) / HmSq(v.z * HM_ASPECT * 1.25));
+			for (int j = 0; j < 2; ++j)
+			{
+				float wk;
+				float fr = HmFront(dObj[vi + 1], dt - 0.26 * float(j), 0.30, 0.62, wk) * c.z * (1.0 - 0.4 * float(j));
+				vesselRing += fr;
+				waveS += fr;
+				waveQ += fr * fr;
+				afterglow2 += wk * c.z * 0.55;
+			}
+		}
+	}
+	L += lerp(HM_MOON, HM_WHITE, 0.25) * mB.g * vesselGlow * (0.45 + 1.1 * lumc) * 1.1;
+	L += HM_WHITE * mA.g * rimFlash * 1.6;
+	L += lerp(HM_MOON, HM_WHITE, 0.4) * vesselRing * (inside * (0.35 + 1.2 * mA.a + 0.55 * lumc) + outside * 0.36 * wallEnv * wallGain);
+
+	// ------------------------------------------------------------------
+	// Fruit: every plucked note lights one, and in the last act each note leaves the
+	// picture as a small lantern
+	// ------------------------------------------------------------------
+	float fruitGlow = 0.0;
+	float fruitHalo = 0.0;
+	float fruitRing = 0.0;
+	[loop]
+	for (int iNote = 0; iNote < HM_FRUIT_NOTE_COUNT; ++iNote)
+	{
+		float4 n = HM_FRUIT_NOTE[iNote];
+		float dt = t - n.x;
+		if (dt > 0.0 && dt < 7.0)
+		{
+			float4 f = HM_FRUIT[int(n.y + 0.5)];
+			float2 qf = float2(f.x * HM_ASPECT, f.y);
+			float d = length(q - qf);
+			float env = (1.0 - exp(-dt / 0.02)) * exp(-dt / 1.15) * n.z;
+			fruitGlow += env * exp(-(d * d) / HmSq(f.z * 1.35));
+			fruitHalo += env * exp(-(d * d) / HmSq(f.z * 3.2));
+			float r = f.z + 0.21 * dt;
+			float x = (d - r) / (0.005 + 0.020 * dt);
+			fruitRing += exp(-x * x) * exp(-dt / 0.75) * n.z;
+
+		}
+	}
+	float goldBase = 0.18 * smoothstep(HM_ACT_ANSWER + 3.0, HM_ACT_HARMONY, t) + 0.42 * harmonyFront;
+	goldBase *= curtain * (0.85 + 0.15 * sin(clock * 1.7 + q.x * 9.0));
+	L += HM_GOLD * mA.r * (fruitGlow * 2.2 + goldBase);
+	L += HM_GOLD * fruitHalo * 0.16 * inside;
+	L += lerp(HM_GOLD, HM_WHITE, 0.3) * fruitRing * 0.5 * (inside * (0.35 + 0.8 * mA.a) + outside * 0.2 * wallEnv * wallGain);
+
+	// ------------------------------------------------------------------
+	// Blossoms: glass bells, glints, and petals that drift out over the wall
+	// ------------------------------------------------------------------
+	float blossomGlow = 0.0;
+	float glint = 0.0;
+	float3 petals = float3(0.0, 0.0, 0.0);
+	float bellWave = 0.0;
+	float kGlint = 1.0 / max(0.0013, pix);
+	[loop]
+	for (int iBell = 0; iBell < HM_BELL_COUNT; ++iBell)
+	{
+		float4 bl = HM_BELL[iBell];
+		float dt = t - bl.x;
+		if (dt > 0.0 && dt < 9.0)
+		{
+			float4 bp = HM_BLOSSOM[int(bl.y + 0.5)];
+			float2 qb = float2(bp.x * HM_ASPECT, bp.y);
+			float2 dq = q - qb;
+			float env = (1.0 - exp(-dt / 0.01)) * exp(-dt / 0.95) * bl.z;
+			blossomGlow += env * exp(-dot(dq, dq) / HmSq(0.050));
+			float star = exp(-abs(dq.x) * kGlint) * exp(-abs(dq.y) * 26.0) + exp(-abs(dq.y) * kGlint) * exp(-abs(dq.x) * 26.0);
+			glint += star * exp(-dt / 0.32) * bl.z;
+
+			float h1 = HmHash(float(iBell) * 2.31 + 0.5);
+			float h2 = HmHash(float(iBell) * 7.77 + 1.5);
+			float h3 = HmHash(float(iBell) * 4.19 + 3.5);
+			// a wave in the shape of the bouquet
+			float wk;
+			float fr = HmFront(dObj[6], dt, 0.20, 0.30, wk) * bl.z * 0.55;
+			bellWave += fr;
+			waveS += fr;
+			waveQ += fr * fr;
+			afterglow2 += wk * bl.z * 0.35;
+
+			// and a petal lets go of the painted flower and falls: down through the picture,
+			// past the bottom of the frame, onto the wall
+			float fallY = (0.045 + 0.050 * h2) * dt + 0.0065 * dt * dt;
+			float sway = sin(dt * (1.3 + 0.8 * h1) + h3 * HM_TAU) * (0.016 + 0.006 * dt) + (h1 - 0.5) * 0.030 * dt;
+			float2 qp = qb + float2(sway, fallY);
+			float rot = dt * (1.2 + h2) + h3 * HM_TAU;
+			float2 e = q - qp;
+			float2 er = float2(e.x * cos(rot) + e.y * sin(rot), -e.x * sin(rot) + e.y * cos(rot));
+			float flutter = 0.30 + 0.70 * abs(sin(dt * 2.6 + h1 * 9.0));
+			float e2 = HmSq(er.x / 0.0150) + HmSq(er.y / (0.0075 * flutter + 0.0016));
+			float pet = 1.0 - smoothstep(0.50, 1.0, e2);
+			float life = smoothstep(0.0, 0.35, dt) * (1.0 - smoothstep(6.5, 9.0, dt));
+			petals += lerp(HM_WHITE, HM_MOON, 0.35 * h2) * pet * life * 0.95 * step(0.22, h3);
+		}
+	}
+	float bloomBase = (0.10 * smoothstep(HM_ACT_ANSWER + 8.0, HM_ACT_HARMONY, t) + 0.55 * harmonyFront) * curtain;
+	L += HM_WHITE * mB.a * (blossomGlow * 2.4 + bloomBase * (0.8 + 0.2 * sin(clock * 2.3 + q.y * 30.0)));
+	L += HM_WHITE * glint * 0.9 * inside;
+	L += petals * (inside + outside * wallGain * (0.25 + 0.75 * wallEnv));
+	L += HM_WHITE * bellWave * (inside * (0.30 + 1.0 * mA.a + 0.5 * lumc) + outside * 0.30 * wallEnv * wallGain);
+	// paint crossed by the bowls' and the flowers' waves
+	L += wakeTone * (1.0 - exp(-afterglow2 * 1.15)) * lerp(0.52, 0.36, harmonyOn) * hush * inside;
+
+	// Harmony made visible: where waves from different things cross, the crossing lights up gold.
+	float crossing = max(waveS * waveS - waveQ, 0.0) * 0.5;
+	L += lerp(HM_GOLD, HM_WHITE, 0.30) * (1.0 - exp(-crossing * 2.0)) * 1.35 * (inside + outside * 0.75 * wallEnv * wallGain);
+
+	// The pale figure in the middle listens.
+	float figLevel = (0.10 * smoothstep(HM_ACT_RESONANCE + 6.0, HM_ACT_ANSWER, t) + 0.50 * harmonyFront + 0.20 * chordPulse) * curtain;
+	L += lerp(HM_MOON, HM_WHITE, 0.5) * mB.b * figLevel * (0.4 + 0.9 * lumc);
+
+	// ------------------------------------------------------------------
+	// The wall in the last act
+	// ------------------------------------------------------------------
+	// Dust of light rising through the room.
+	float dustLevel = 0.70 * harmonyFront * (1.0 - smoothstep(HM_ACT_AFTERGLOW + 2.0, HM_ACT_AFTERGLOW + 8.0, t));
+	if (dustLevel > 0.001)
+	{
+		float3 dust = float3(0.0, 0.0, 0.0);
+		for (int layer = 0; layer < 2; ++layer)
+		{
+			float sc = (layer == 0) ? 9.0 : 15.0;
+			float2 dq = q * sc + float2(sin(t * 0.21 + float(layer)) * 0.6, t * (0.20 + 0.12 * float(layer))) + float(layer) * 31.7;
+			float2 cell = floor(dq);
+			float2 fr = frac(dq);
+			float h = HmHash2(cell);
+			float2 pos = float2(HmHash2(cell + 3.1), HmHash2(cell + 7.7)) * 0.7 + 0.15;
+			float tw = pow(0.5 + 0.5 * sin(clock * (0.8 + 2.2 * h) + h * 40.0), 3.0);
+			float dd = length(fr - pos) / sc;
+			float mote = exp(-HmSq(dd / max(0.0026, pix * 1.1))) + 0.12 * exp(-HmSq(dd / 0.010));
+			dust += lerp(HM_MOON, HM_WHITE, h) * mote * tw * step(0.78, h);
+		}
+		L += dust * dustLevel * saturate(fall * 2.0) * pool * shade * (outside * wallGain + inside * 0.25);
+	}
+
+	// ------------------------------------------------------------------
+	// The audience's notes
+	// ------------------------------------------------------------------
+	// What the audience played: every note they pluck climbs out of the fruit bowl, stays on the
+	// wall as a star, and the stars join up in the order they were played.
+	{
+		float4 marks[8] = { Mk0, Mk1, Mk2, Mk3, Mk4, Mk5, Mk6, Mk7 };
+		float2 mpos[8];
+		float mlive[8];
+		float2 qBowl = float2(0.674 * HM_ASPECT, 0.845);
+		float fall = smoothstep(HM_ACT_AFTERGLOW + 4.5, HM_ACT_AFTERGLOW + 10.0, t);
+		float lastChord = exp(-max(t - HM_ACT_AFTERGLOW, 0.0) / 1.4) * step(HM_ACT_AFTERGLOW, t);
+		float3 starL = float3(0.0, 0.0, 0.0);
+		for (int im = 0; im < 8; ++im)
+		{
+			float4 mk = marks[im];
+			float age = t - mk.z;
+			float live = step(0.01, mk.w) * step(0.0, age);
+			float k = smoothstep(0.0, 1.7, age);
+			float2 rest = float2(mk.x * HM_ASPECT, mk.y);
+			float2 pos = lerp(qBowl, rest, k) + float2(0.0, -0.22 * sin(k * HM_PI));
+			pos = lerp(pos, qBowl, fall);
+			mpos[im] = pos;
+			mlive[im] = live * k * (1.0 - fall);
+			if (live > 0.5)
+			{
+				float2 dS = q - pos;
+				float d2 = dot(dS, dS);
+				float rS = 0.0040 + 0.0050 * mk.w;
+				float tw = 0.78 + 0.22 * sin(clock * (2.0 + float(im) * 0.37) + float(im) * 2.1);
+				float flare = exp(-abs(dS.x) / max(0.0012, pix)) * exp(-abs(dS.y) / (rS * 5.0)) + exp(-abs(dS.y) / max(0.0012, pix)) * exp(-abs(dS.x) / (rS * 5.0));
+				float star = exp(-d2 / (rS * rS)) + 0.16 * exp(-d2 / (rS * rS * 14.0)) + 0.22 * flare * mk.w;
+				float born = 1.0 + 1.5 * exp(-age / 0.5);
+				starL += lerp(HM_GOLD, HM_WHITE, 0.25 + 0.5 * mk.w) * star * tw * born * (1.0 + 2.2 * lastChord) * (1.0 - smoothstep(0.85, 1.0, fall));
+			}
+		}
+		float joins = 0.0;
+		for (int il = 0; il < 8; ++il)
+		{
+			int ip = (il + 7) % 8;
+			float both = min(mlive[il], mlive[ip]) * step(marks[ip].z, marks[il].z - 0.001);
+			if (both > 0.01)
+			{
+				joins += exp(-HmSq(HmSegment(q, mpos[ip], mpos[il]) / max(0.0013, pix * 0.8))) * both;
+			}
+		}
+		L += starL * (outside * wallGain + inside * 0.6) + lerp(HM_GOLD, HM_WHITE, 0.5) * joins * (0.015 + 0.50 * lastChord) * outside * wallGain;
+	}
+
+	// A thin line of light on the paper margin: the frame catches fire once, then keeps an ember.
+	float marginD = -insideD; // > 0 outside the image
+	float rimLine = exp(-HmSq((marginD - 0.0065) / max(0.0022, pix * 1.2)));
+	float ang = atan2(q.y - qMid.y, q.x - qMid.x) / HM_TAU + 0.5;
+	float lap = (t - 0.12) / 1.9;
+	float runner = exp(-HmSq(frac(ang - lap + 0.5) - 0.5) / 0.0016) * step(0.0, lap) * step(lap, 1.15);
+	// the key press is answered at once: the whole frame flashes, then one spark runs round it
+	float rimLevel = 1.3 * exp(-max(t, 0.0) / 0.22) * step(0.0, t) + runner * 1.6 + 0.035 * smoothstep(2.0, 4.0, t) * endFade + 0.30 * chordPulse * step(HM_ACT_HARMONY, t) * curtain + shock * 0.6;
+	L += lerp(HM_MOON, HM_WHITE, 0.5) * rimLine * rimLevel;
+
+	// Everything of the show folds away at the very end; the idle moonlight takes over.
+	float showFade = 1.0 - smoothstep(HM_SHOW_END - 3.0, HM_SHOW_END - 0.2, t);
+	L *= showFade * showOn;
+
+	// ------------------------------------------------------------------
+	// Idle: the picture asleep under a slow moon
+	// ------------------------------------------------------------------
+	float idleMix = max(idleK, showOn * smoothstep(HM_SHOW_END - 5.5, HM_SHOW_END - 0.4, t));
+	if (idleMix > 0.001)
+	{
+		float breathe = 0.5 + 0.5 * sin(clock * 0.42);
+		float3 idleL = tint * (0.18 + 0.80 * lumc) * (0.070 + 0.030 * breathe);
+		float sweep = frac(clock / 41.0) * 2.9 - 0.7;
+		float band = exp(-HmSq((p.x + p.y * 0.55 - sweep) / 0.24));
+		idleL += tint * lumc * band * 0.10;
+		idleL *= 0.80 + 0.40 * HmFbm(q * 2.6 + float2(clock * 0.04, clock * 0.025));
+		idleL *= shade * lerp(1.0, relief, 0.75) * 1.12;
+		idleL *= inside;
+
+		float slot = floor(clock / 3.9);
+		float ph = frac(clock / 3.9) * 3.9;
+		float4 ff = HM_FRUIT[int(HmHash(slot * 3.3) * 5.99)];
+		float2 qff = float2(ff.x * HM_ASPECT, ff.y);
+		float tw = (1.0 - exp(-ph / 0.35)) * exp(-ph / 1.3);
+		idleL += HM_GOLD * mA.r * exp(-dot(q - qff, q - qff) / HmSq(ff.z * 1.5)) * tw * 0.75;
+		idleL += HM_GOLD * mA.r * 0.045;
+
+		// the strings keep a breath of light, and the wall a faint halo
+		float sIdle = 0.0;
+		if (p.y < HM_STRING_V_END && p.y > 0.0)
+		{
+			for (int k3 = 0; k3 < 5; ++k3)
+			{
+				float u0 = HM_STRING_U0 + HM_STRING_DU * float(k3) + HM_STRING_SLOPE * p.y;
+				sIdle += exp(-HmSq((p.x - u0) * HM_ASPECT / max(0.0010, pix * 0.85)));
+			}
+		}
+		idleL += HM_WHITE * sIdle * (0.05 + 0.04 * breathe) * inside;
+		float dOutIdle = max(HmBoxSdf(q, float2(0.0, 0.0), float2(HM_ASPECT, 1.0)), 0.0);
+		idleL += float3(0.20, 0.38, 1.0) * exp(-dOutIdle / 0.10) * (0.030 + 0.018 * breathe) * outside * wallGain;
+		L += idleL * idleMix;
+	}
+
+	// ------------------------------------------------------------------
+	// Live plucks: every Space press during the show lands on a fruit
+	// ------------------------------------------------------------------
+	float4 plucks[4] = { Pl0, Pl1, Pl2, Pl3 };
+	for (int iPl = 0; iPl < 4; ++iPl)
+	{
+		float4 e = plucks[iPl];
+		float dt = clock - e.z;
+		if (dt > 0.0 && dt < 5.0)
+		{
+			int spot = int(HM_PLUCK_SPOT[int(e.x + 0.5)].x + 0.5);
+			float4 f = HM_FRUIT[spot];
+			float2 qf = float2(f.x * HM_ASPECT, f.y);
+			float d = length(q - qf);
+			float force = clamp(e.y, 0.2, 1.0); // how long Space was held
+			float env = (1.0 - exp(-dt / 0.015)) * exp(-dt / 1.0) * (0.55 + 0.75 * force);
+			float3 pl = HM_GOLD * mA.r * env * exp(-(d * d) / HmSq(f.z * 1.4)) * 2.6;
+			pl += HM_GOLD * env * exp(-(d * d) / HmSq(f.z * 3.5)) * 0.25 * inside;
+			float rings = 0.0;
+			for (int j2 = 0; j2 < 2; ++j2)
+			{
+				float dj = dt - 0.16 * float(j2);
+				if (dj > 0.0)
+				{
+					float r = f.z + (0.36 + 0.52 * force) * dj;
+					float x = (d - r) / (0.005 + 0.012 * r);
+					rings += exp(-x * x) * exp(-dj / (1.0 + 1.3 * force)) * (1.0 - 0.7 * float(j2)) * (0.45 + 0.85 * force);
+				}
+			}
+			pl += lerp(HM_GOLD, HM_WHITE, 0.45) * rings * (inside * (0.30 + 0.9 * mA.a + 0.4 * lumc) + outside * 0.35 * wallEnv * wallGain);
+			for (int j3 = 0; j3 < 5; ++j3)
+			{
+				float a3 = e.w * HM_TAU + float(j3) * 1.2566;
+				float2 qo = qf + float2(cos(a3), sin(a3)) * (0.03 + (0.14 + 0.30 * force) * dt * (1.0 - 0.08 * dt)) + float2(0.0, -0.03 * dt * dt);
+				float dd = dot(q - qo, q - qo);
+				pl += lerp(HM_GOLD, HM_WHITE, 0.4) * exp(-dd / HmSq(0.007 + 0.002 * dt)) * smoothstep(0.0, 0.2, dt) * (1.0 - smoothstep(2.5, 4.5, dt)) * (inside * 0.8 + outside * wallGain);
+			}
+			L += pl;
+		}
+	}
+
+	// While Space is held the chosen fruit gathers light: the longer, the stronger the note.
+	if (HoldP.y > 0.001)
+	{
+		float4 fh = HM_FRUIT[int(HM_PLUCK_SPOT[int(HoldP.x + 0.5)].x + 0.5)];
+		float2 qh = float2(fh.x * HM_ASPECT, fh.y);
+		float dh = length(q - qh);
+		float charge = saturate(HoldP.y);
+		float rh = fh.z * (3.4 - 2.2 * charge);
+		float closing = exp(-HmSq((dh - rh) / max(0.0025, pix * 1.3)));
+		float3 hl = HM_GOLD * mA.r * exp(-(dh * dh) / HmSq(fh.z * 1.4)) * (0.5 + 2.0 * charge);
+		hl += lerp(HM_GOLD, HM_WHITE, 0.5) * closing * (0.25 + 0.75 * charge) * (0.85 + 0.15 * sin(clock * 30.0));
+		hl += HM_GOLD * exp(-(dh * dh) / HmSq(fh.z * 3.0)) * 0.20 * charge;
+		L += hl * inside;
+	}
+
+	} // the first version of the show
+
+	// Nothing may reach the edge of the projector's raster: a lit rectangle on the wall would
+	// give the machine away.
+	float2 edgePx = min(UV, 1.0 - UV) * ViewSize.xy;
+	float raster = smoothstep(0.0, 0.10 * ViewSize.y, min(edgePx.x, edgePx.y));
+	L = max(L, 0.0) * Ctrl.z * front * lerp(1.0, raster, outside);
+	L = HmSoftClip(L);
+
+	// ------------------------------------------------------------------
+	// Calibration view: the picture's own edges, to lay over the real painting
+	// ------------------------------------------------------------------
+	if (Ctrl.y > 0.5)
+	{
+		float3 paintRaw = TexPaint.SampleLevel(SmpPaint, saturate(p), lod).rgb;
+		float edgeRaw = TexMaskA.SampleLevel(SmpMaskA, saturate(p), lod).a;
+		float3 c = inside * (paintRaw * 0.55 + float3(0.15, 0.85, 1.0) * edgeRaw * 0.75);
+		float aa = max(0.0018, pix * 1.3);
+		float border = exp(-HmSq(insideD / aa));
+		float boardLine = exp(-HmSq(boardD / (aa / HM_ASPECT))) * 0.5;
+		float2 g = abs(frac(p * 4.0 + 0.5) - 0.5) / 4.0 * float2(HM_ASPECT, 1.0);
+		float grid = exp(-HmSq(min(g.x, g.y) / aa)) * 0.16 * outside;
+		float crossHair = (exp(-HmSq((p.x - 0.5) * HM_ASPECT / aa)) + exp(-HmSq((p.y - 0.5) / aa))) * 0.35 * inside;
+		c += float3(1.0, 1.0, 1.0) * border + float3(1.0, 0.7, 0.2) * (boardLine + crossHair) + float3(0.3, 0.5, 1.0) * grid;
+		L = saturate(c) * front;
+	}
+
+	// ------------------------------------------------------------------
+	// Preview: the same light thrown onto a photograph of the wall
+	// ------------------------------------------------------------------
+	if (Ctrl.x > 0.5)
+	{
+		// A moderately dark room, not a black one: the wall and the painting stay dimly
+		// visible (a little greyer and cooler, as at night), the projector's "black" still
+		// throws a faint veil over everything it covers, and its light only adds to what is
+		// there. A camera-like shoulder rolls off the brightest patches.
+		float3 wall = TexWall.SampleLevel(SmpWall, UV * SimRect.xy + SimRect.zw, 0).rgb;
+		float wallLum = dot(wall, HM_LUMA);
+		float3 room = lerp(float3(wallLum, wallLum, wallLum), wall, 0.70) * float3(0.86, 0.93, 1.00) * 0.085;
+		float3 beam = wall * (0.006 + L * 1.9);
+		float3 seen = room + beam;
+		seen = (1.0 - exp(-seen * 1.35)) / (1.0 - exp(-1.35));
+		float grain = HmHash2(UV * ViewSize.xy + frac(clock * 7.31) * 91.7) - 0.5;
+		L = max(seen + grain * 0.010 * sqrt(seen + 0.002), 0.0);
+	}
+
+	return HmEncode(L);
+}
+
+#endif

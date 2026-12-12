@@ -1,0 +1,300 @@
+// HarmonyPrint.ush
+//
+// Version 2 of the show: "Print". The painting is a serigraph, every colour pulled through
+// its own screen. The projector pulls it again: one screen of ink is lit at a time, a blade
+// of light crossing the picture for every note of the tuning; then the screens drift out of
+// register, slide off the picture and hang on the wall as proofs; on the first chord of the
+// last act they fly back and lock - harmony is the moment a print comes into register - and
+// the whole wall becomes one large impression of the picture, breathing in and out of
+// register with every chord.
+
+#ifndef HARMONY_PRINT_USH
+#define HARMONY_PRINT_USH
+
+// screens in the order they are pulled: paper white, pale, mid blue, the darks, gold
+static const float3 HM_PRINT_ON_PAINT[5] = {
+	float3(1.00, 0.95, 0.84) * 0.50,
+	float3(0.80, 0.90, 1.00) * 0.62,
+	float3(0.55, 0.74, 1.00) * 0.95,
+	float3(0.46, 0.60, 1.00) * 1.70,
+	float3(1.00, 0.70, 0.28) * 1.75
+};
+static const float3 HM_PRINT_ON_WALL[5] = {
+	float3(1.00, 0.96, 0.86) * 0.62,
+	float3(0.62, 0.74, 0.92) * 0.60,
+	float3(0.30, 0.46, 0.86) * 0.62,
+	float3(0.10, 0.17, 0.52) * 0.70,
+	float3(1.00, 0.62, 0.18) * 0.95
+};
+// where each proof hangs while it is off the picture (isotropic painting coordinates)
+static const float3 HM_PRINT_STATION[5] = {
+	float3(-0.615, 0.115, 0.50),
+	float3(1.865, 0.115, 0.50),
+	float3(-0.615, 0.885, 0.50),
+	float3(1.865, 0.885, 0.50),
+	float3(0.625, -0.505, 0.40)
+};
+
+float HmPrintMask(Texture2D TexInkA, SamplerState SmpInkA, Texture2D TexInkB, SamplerState SmpInkB, float2 uv, int k, float lod)
+{
+	float2 e = min(uv, 1.0 - uv);
+	float inRect = smoothstep(0.0, 0.004, min(e.x, e.y));
+	if (inRect <= 0.0)
+	{
+		return 0.0;
+	}
+	uv = saturate(uv);
+	float m;
+	if (k == 0) { m = TexInkB.SampleLevel(SmpInkB, uv, lod).r; }
+	else if (k == 1) { m = TexInkA.SampleLevel(SmpInkA, uv, lod).a; }
+	else if (k == 2) { m = TexInkA.SampleLevel(SmpInkA, uv, lod).b; }
+	else if (k == 3) { float4 a = TexInkA.SampleLevel(SmpInkA, uv, lod); m = saturate(a.r + a.g); }
+	else { m = TexInkB.SampleLevel(SmpInkB, uv, lod).g; }
+	return m * inRect;
+}
+
+// One pull of the blade. dir: 0 = downwards, 1 = left to right, 2 = right to left, 3 = upwards.
+// revealed = this point has been passed; blade = the line of light itself; wet = just inked.
+void HmPrintPass(float2 q, float pix, float age, float dur, int dir, out float revealed, out float blade, out float wet)
+{
+	float s = (dir == 0) ? q.y : ((dir == 1) ? q.x / HM_ASPECT : ((dir == 2) ? 1.0 - q.x / HM_ASPECT : 1.0 - q.y));
+	float span = (dir == 0 || dir == 3) ? 1.0 : HM_ASPECT;
+	float across = (dir == 0 || dir == 3) ? q.x / HM_ASPECT : q.y;
+	float k = saturate(age / dur);
+	float b = lerp(-0.14, 1.14, k * k * (3.0 - 2.0 * k));
+	float live = step(0.0, age);
+	revealed = live * smoothstep(b + 0.004, b - 0.004, s);
+	float w = max(0.0045, pix * 1.6);
+	float lane = smoothstep(-0.085, -0.065, across) * (1.0 - smoothstep(1.065, 1.085, across));
+	float moving = live * (1.0 - step(dur, age));
+	blade = exp(-HmSq((s - b) * span / w)) * lane * moving;
+	// a soft flood of light runs just ahead of the blade, the wet ink shines just behind it
+	blade += 0.22 * exp(-HmSq((s - b - 0.03) * span / 0.03)) * lane * moving;
+	wet = revealed * exp(-max(b - s, 0.0) * span / 0.16) * moving;
+}
+
+float HmPrintMark(float2 q, float2 at, float pix)
+{
+	// a printer's register mark: a circle with a cross through it
+	float2 v = q - at;
+	float w = max(0.0013, pix * 0.9);
+	float d = length(v);
+	float ring = exp(-HmSq((d - 0.013) / w));
+	float cross = (exp(-HmSq(v.x / w)) + exp(-HmSq(v.y / w))) * (1.0 - smoothstep(0.022, 0.026, max(abs(v.x), abs(v.y))));
+	return saturate(ring + cross);
+}
+
+float3 HmShowPrint(HmCtx c, Texture2D TexInkA, SamplerState SmpInkA, Texture2D TexInkB, SamplerState SmpInkB)
+{
+	float t = c.t;
+	float2 q = c.q;
+	float pix = c.pix;
+	float2 qMid = float2(0.5 * HM_ASPECT, 0.5);
+	float3 L = float3(0.0, 0.0, 0.0);
+
+	float harmony = step(HM_ACT_HARMONY, t);
+	float curtain = 1.0 - smoothstep(HM_SHOW_END - 3.0, HM_SHOW_END - 0.3, t);
+	float hush = 1.0 - 0.80 * smoothstep(HM_ACT_HARMONY - 1.6, HM_ACT_HARMONY - 0.9, t) * (1.0 - smoothstep(HM_ACT_HARMONY - 0.6, HM_ACT_HARMONY - 0.05, t));
+
+	// every chord of the last act is a moment of register
+	float chordPulse = 0.0;
+	float chordAge = 100.0;
+	int chordIndex = 0;
+	for (int iC = 0; iC < 5; ++iC)
+	{
+		float dt = t - (HM_ACT_HARMONY + 4.0 * float(iC));
+		if (dt > 0.0)
+		{
+			chordPulse += exp(-dt / 1.0) * smoothstep(0.0, 0.05, dt);
+			chordAge = dt;
+			chordIndex = iC;
+		}
+	}
+	// between chords the screens ease apart again; on the chord they snap home
+	float slack = (t > HM_ACT_HARMONY && t < HM_ACT_AFTERGLOW) ? smoothstep(2.0, 3.9, chordAge) : 0.0;
+
+	static const float3 chordTone[5] = {
+		float3(0.72, 0.84, 1.00), float3(0.50, 0.66, 1.00), float3(1.00, 0.86, 0.60), float3(0.62, 0.80, 1.00), float3(1.00, 0.95, 0.86) };
+	float3 tone = lerp(float3(1.0, 1.0, 1.0), chordTone[chordIndex], 0.55 * harmony);
+
+	// the screens leave the picture one by one in the third act and come home together
+	float home = smoothstep(HM_ACT_HARMONY - 0.62, HM_ACT_HARMONY - 0.02, t);
+	float drift = 0.020 * smoothstep(HM_ACT_RESONANCE, HM_ACT_ANSWER - 1.0, t) * (1.0 - home) + 0.014 * slack;
+
+	float lodBig = clamp(c.lod - 1.0, 0.0, 5.0);
+	float2 uvBigBase = 0.5 + (c.p - 0.5) / 2.05;
+	float bigLevel = smoothstep(HM_ACT_HARMONY - 0.1, HM_ACT_HARMONY + 1.6, t) * curtain;
+	float2 dBox = max(abs(q - qMid) - float2(0.5 * HM_ASPECT, 0.5), 0.0);
+	float wallEnv = exp(-(HmSq(dBox.x / 0.40) + HmSq(dBox.y / 0.32)));
+
+	float bladeSum = 0.0;
+	float3 bladeCol = float3(0.0, 0.0, 0.0);
+	float seam = TexInkB.SampleLevel(SmpInkB, saturate(c.p), c.lod).b * c.inside;
+
+	[loop]
+	for (int k = 0; k < 5; ++k)
+	{
+		// ---- when this screen was pulled, and what has happened to it since ----
+		float tPull = HM_BOW[k].x;
+		float revealed, blade, wet;
+		HmPrintPass(q, pix, t - tPull, 1.9, 0, revealed, blade, wet);
+		float level = revealed * (0.26 + 0.95 * exp(-max(t - tPull - 1.9, 0.0) / 2.2));
+		float sheen = wet;
+		bladeSum += blade;
+		bladeCol += HM_PRINT_ON_WALL[k] * blade;
+
+		// taken off again at the very end, the gold first, the paper last
+		float tLift = HM_STRING_PLUCK[4 - k].x;
+		float rOff, bOff, wOff;
+		HmPrintPass(q, pix, t - tLift, 1.5, 3, rOff, bOff, wOff);
+		float present = 1.0 - rOff;
+		bladeSum += bOff * 0.7;
+		bladeCol += HM_PRINT_ON_WALL[k] * bOff * 0.7;
+
+		float2 dir = float2(cos(float(k) * 1.2566 + 0.5), sin(float(k) * 1.2566 + 0.5));
+		float breath = 1.0 + 0.30 * sin(c.clock * 0.9 + float(k) * 1.7);
+
+		// ---- where the screen is: on the picture, or sliding out to hang on the wall ----
+		float tGo = HM_CHIME[k].x;
+		float away = smoothstep(0.0, 1.5, t - tGo) * (1.0 - home);
+		float3 st = HM_PRINT_STATION[k];
+		float2 sway = float2(sin(c.clock * 0.55 + float(k) * 2.0), cos(c.clock * 0.43 + float(k))) * 0.006 * away;
+		float2 centre = lerp(qMid + dir * drift * breath, st.xy + sway, away);
+		float scale = lerp(1.0, st.z, away);
+		float2 uvK = 0.5 + (q - centre) / (float2(HM_ASPECT, 1.0) * scale);
+		float m = HmPrintMask(TexInkA, SmpInkA, TexInkB, SmpInkB, uvK, k, clamp(c.lod + log2(1.0 / scale), 0.0, 5.0));
+
+		// ---- re-inked by the cello, by the bowls, by the audience ----
+		float ring = 0.0;
+		[loop]
+		for (int iB = 5; iB < HM_BOW_COUNT; ++iB)
+		{
+			float4 b = HM_BOW[iB];
+			float dt = t - b.x;
+			// the low strings ink the darks, the top string the gold
+			int screen = (b.z < 0.5) ? 3 : ((b.z < 1.5) ? 2 : ((b.z < 2.5) ? 1 : ((b.z < 3.5) ? 0 : 4)));
+			if (screen == k && HM_BOW_INFO[iB].x > 0.5 && HM_BOW_INFO[iB].x < 1.5 && dt > 0.0 && dt < 6.0 && b.x < HM_ACT_AFTERGLOW)
+			{
+				float r2, b2, w2;
+				HmPrintPass(q, pix, dt, 1.5, 1 + (iB % 2), r2, b2, w2);
+				float early = 1.0 - step(HM_ACT_ANSWER, b.x); // later the screens are on the wall and only ring
+				ring += r2 * exp(-max(dt - 0.7, 0.0) / 1.7) * b.w * lerp(0.35, 0.75, early);
+				sheen += w2 * early;
+				bladeSum += b2 * early * (1.0 - away);
+				bladeCol += HM_PRINT_ON_WALL[k] * b2 * early * (1.0 - away);
+			}
+		}
+		for (int iCh = 0; iCh < HM_CHIME_COUNT; ++iCh)
+		{
+			float dt = t - HM_CHIME[iCh].x;
+			if ((iCh % 5) == k && dt > 0.0 && dt < 5.0)
+			{
+				ring += exp(-dt / 1.2) * smoothstep(0.0, 0.04, dt) * HM_CHIME[iCh].z * 0.8;
+			}
+		}
+		float4 plucks[4] = { c.pl0, c.pl1, c.pl2, c.pl3 };
+		for (int iPl = 0; iPl < 4; ++iPl)
+		{
+			float4 e = plucks[iPl];
+			float dt = c.clock - e.z;
+			if ((int(e.x + 0.5) % 5) == k && dt > 0.0 && dt < 6.0)
+			{
+				float r3, b3, w3;
+				HmPrintPass(q, pix, dt, 1.1 - 0.35 * e.y, int(e.w * 3.99), r3, b3, w3);
+				ring += r3 * exp(-max(dt - 0.5, 0.0) / 1.5) * (0.5 + 0.7 * e.y);
+				sheen += w3;
+				bladeSum += b3;
+				bladeCol += HM_PRINT_ON_WALL[k] * b3;
+			}
+		}
+		if (c.hold.y > 0.001 && (int(c.hold.x + 0.5) % 5) == k)
+		{
+			// Space held: this screen is flooded and waits for the pull
+			ring += 0.45 * saturate(c.hold.y) * (0.8 + 0.2 * sin(c.clock * 24.0));
+		}
+
+		float lit = present * (level + ring + 0.9 * sheen + harmony * (0.24 + 0.60 * chordPulse) * curtain);
+		lit *= lerp(1.0, 0.72, harmony);
+
+		// on the picture the light is tuned to bring that ink out; off it, it is the ink's own colour
+		float3 onPaint = HM_PRINT_ON_PAINT[k] * tone * (0.32 + 0.95 * c.lumc + 0.25 * seam);
+		float3 onWall = HM_PRINT_ON_WALL[k] * c.wallGain * (0.55 + 0.45 * away);
+		L += m * lit * hush * (onPaint * c.inside + onWall * c.outside * step(0.02, away + drift * 30.0));
+
+		// a proof on the wall has its own thin frame, and answers the fruit and the flowers
+		if (away > 0.02 && c.outside > 0.0)
+		{
+			float2 e2 = min(uvK, 1.0 - uvK) * float2(HM_ASPECT, 1.0) * scale;
+			float edge = min(e2.x, e2.y);
+			float frame = exp(-HmSq(edge / max(0.0014, pix))) * step(-0.004, edge);
+			L += HM_PRINT_ON_WALL[k] * frame * 0.55 * away * present * hush * c.wallGain * c.outside * (0.6 + ring);
+		}
+
+		// ---- the large impression on the wall, in and out of register ----
+		if (bigLevel > 0.001 && c.outside > 0.0)
+		{
+			float2 uvBig = uvBigBase - dir * (0.016 * slack + 0.045 * (1.0 - smoothstep(0.0, 0.9, t - HM_ACT_HARMONY))) * breath / float2(HM_ASPECT, 1.0);
+			float2 eBig = min(uvBig, 1.0 - uvBig);
+			float mb = HmPrintMask(TexInkA, SmpInkA, TexInkB, SmpInkB, uvBig, k, lodBig) * smoothstep(0.0, 0.12, min(eBig.x, eBig.y));
+			L += HM_PRINT_ON_WALL[k] * tone * mb * present * bigLevel * (0.36 + 0.32 * chordPulse) * wallEnv * c.wallGain * c.outside;
+		}
+	}
+
+	// the blade itself: a line of light that runs past the picture's edges onto the board
+	L += (lerp(HM_WHITE, bladeCol / max(bladeSum, 1e-3), 0.45) * saturate(bladeSum)) * (c.inside * (0.30 + 0.55 * c.lumc) + c.outside * 0.60 * c.wallGain) * hush;
+
+	// ---- register marks at the four corners, and the printer's tally under the picture ----
+	float marks = 0.0;
+	marks += HmPrintMark(q, float2(-0.048, -0.048), pix);
+	marks += HmPrintMark(q, float2(HM_ASPECT + 0.048, -0.048), pix);
+	marks += HmPrintMark(q, float2(HM_ASPECT + 0.048, 1.048), pix);
+	marks += HmPrintMark(q, float2(-0.048, 1.048), pix);
+	float start = exp(-max(t, 0.0) / 0.3) * step(0.0, t);
+	float snap = exp(-max(t - HM_ACT_HARMONY, 0.0) / 0.5) * harmony;
+	float markLevel = (0.20 + 1.1 * start + 1.3 * snap + 0.55 * chordPulse + 0.10 * sin(c.clock * 1.3)) * c.showOn * curtain;
+
+	// the tally: one stroke per chord, the five strokes of the character for "right, in register"
+	static const float4 stroke[5] = {
+		float4(0.000, 0.000, 0.050, 0.000), float4(0.025, 0.000, 0.025, 0.050), float4(0.025, 0.025, 0.046, 0.025),
+		float4(0.008, 0.022, 0.008, 0.050), float4(-0.003, 0.050, 0.053, 0.050) };
+	float tally = 0.0;
+	float2 qt = q - float2(0.030, 1.085);
+	for (int iS = 0; iS < 5; ++iS)
+	{
+		float dt = t - (HM_ACT_HARMONY + 4.0 * float(iS));
+		if (dt > 0.0)
+		{
+			float grow = smoothstep(0.0, 0.45, dt);
+			float2 a = stroke[iS].xy;
+			float2 b = lerp(a, stroke[iS].zw, grow);
+			tally += exp(-HmSq(HmSegment(qt, a, b) / max(0.0014, pix))) * (0.55 + 0.9 * exp(-dt / 0.8));
+		}
+	}
+	L += lerp(HM_MOON, HM_WHITE, 0.6) * (marks * markLevel + tally * 0.75 * curtain) * c.outside * c.wallGain;
+
+	// the frame of the picture answers the key press and every register
+	float rim = exp(-HmSq((HmBoxSdf(q, float2(0.0, 0.0), float2(HM_ASPECT, 1.0)) - 0.010) / max(0.0016, pix * 1.1)));
+	L += lerp(HM_MOON, HM_WHITE, 0.5) * rim * (1.2 * start + 0.9 * snap + 0.30 * chordPulse * curtain) * c.outside;
+
+	L *= c.showOn * curtain;
+
+	// ---- asleep: the press at rest. The marks glow, and now and then one screen shows faintly ----
+	float idleMix = max(c.idleK, c.showOn * smoothstep(HM_SHOW_END - 5.0, HM_SHOW_END - 0.4, t));
+	if (idleMix > 0.001)
+	{
+		float slot = floor(c.clock / 7.0);
+		float ph = frac(c.clock / 7.0) * 7.0;
+		int ki = int(HmHash(slot * 5.1) * 4.99);
+		float r4, b4, w4;
+		HmPrintPass(q, pix, ph - 0.4, 2.6, 0, r4, b4, w4);
+		float mi = HmPrintMask(TexInkA, SmpInkA, TexInkB, SmpInkB, c.p, ki, c.lod);
+		float show = r4 * exp(-max(ph - 3.0, 0.0) / 1.2);
+		float3 idleL = HM_PRINT_ON_PAINT[ki] * mi * show * (0.22 + 0.5 * c.lumc) * 0.30 * c.inside;
+		idleL += HM_PRINT_ON_WALL[ki] * b4 * 0.35 * (c.inside * 0.5 + c.outside * c.wallGain * 0.6);
+		idleL += lerp(HM_MOON, HM_WHITE, 0.6) * marks * (0.16 + 0.08 * sin(c.clock * 0.8)) * c.outside * c.wallGain;
+		L += idleL * idleMix;
+	}
+	return L;
+}
+
+#endif
